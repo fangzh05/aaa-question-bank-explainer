@@ -23,11 +23,14 @@ $env:DEEPSEEK_MODEL="deepseek-v4-flash"
 
 ## Runtime
 
-Default segmented non-streaming fallback:
+Default streaming run:
 
 ```powershell
 python scripts/provider_runtime.py --batch-size auto --micro-batch-size 10 --resume --cleanup
 ```
 
-Use `--stream` only after streaming has been verified for the active provider.
+Use `--no-stream` when you want segmented non-streaming fallback:
 
+```powershell
+python scripts/provider_runtime.py --batch-size auto --micro-batch-size 10 --no-stream --resume --cleanup
+```

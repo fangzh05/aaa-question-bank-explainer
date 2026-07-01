@@ -125,6 +125,13 @@ def test_streaming_response_writes_answer_chunks_only() -> None:
         assert partial.read_text(encoding="utf-8") == "答案：E"
 
 
+def test_cli_defaults_to_stream_and_can_disable() -> None:
+    parser = rt.build_arg_parser()
+    assert parser.parse_args([]).stream is True
+    assert parser.parse_args(["--stream"]).stream is True
+    assert parser.parse_args(["--no-stream"]).stream is False
+
+
 def test_fixed_prefix_and_dynamic_payload() -> None:
     prompt = rt.build_prompt("Q1", "CTX")
     assert prompt.startswith(rt.FIXED_PROMPT_PREFIX)

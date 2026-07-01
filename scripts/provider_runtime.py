@@ -862,12 +862,12 @@ def generate_segmented_non_streaming(
     return ProviderResult(provider_used, text, prompt_used, context_used, fallback_used, partial_file=str(final_done))
 
 
-def _main(argv: list[str] | None = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--project-root", default=".")
     parser.add_argument("--input")
     parser.add_argument("--batch-id", default="batch")
-    parser.add_argument("--stream", action="store_true", default=False)
+    parser.add_argument("--stream", dest="stream", action="store_true", default=True)
     parser.add_argument("--no-stream", dest="stream", action="store_false")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--batch-size", default="auto")
@@ -881,6 +881,11 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-replaced-batches", type=int, default=3)
     parser.add_argument("--max-archived-logs", type=int, default=10)
     parser.add_argument("--resume-all", action="store_true")
+    return parser
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     root = Path(args.project_root)

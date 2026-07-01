@@ -182,7 +182,7 @@ Runtime should use capability detection instead of assuming full streaming suppo
 Preferred path:
 
 - If `scripts/provider_runtime.py` already supports OpenAI-compatible streaming or can add streaming with minimal change, use `stream=true`, print chunks in real time, and flush partial output.
-- Only report full streaming support after it has been implemented and tested with the target provider path.
+- Streaming is the default runtime path once the bundled tests prove stream chunks are printed and flushed. Use segmented fallback only when the user passes `--no-stream`, streaming is unavailable, or a provider/tool failure makes streaming unsafe.
 
 Fallback path:
 
@@ -201,8 +201,8 @@ Do not claim full streaming support unless it is actually implemented and tested
 When using `scripts/provider_runtime.py` to generate batch explanation text:
 
 - Support `--resume`, `--batch-size auto`, `--micro-batch-size 10`, `--exam-mode`, and `--abort-file logs/abort.flag`.
-- Support `--stream` only as an explicit capability path.
-- Default to segmented non-streaming fallback unless streaming support has been verified for the current provider.
+- Default to `--stream` so PowerShell can show generated answer text as it arrives.
+- Support `--no-stream` as the explicit segmented fallback path for safer micro-batch writing.
 - In segmented fallback, write each completed micro-batch to disk before starting the next micro-batch.
 - Never delete partial files after failure, timeout, or interruption.
 - Save QA-passed batches to `outputs/batches/{batch_id}.done.md`.
@@ -382,19 +382,19 @@ Checkpoint 使用单文件覆盖更新，不要创建多个 checkpoint 文件。
 
 默认运行时自动 cleanup，不需要用户手动清理。
 
-Default command when full streaming is not verified:
+Default command, with streaming enabled automatically:
 
 ```powershell
 python scripts/provider_runtime.py --batch-size auto --resume --cleanup
 ```
 
-Segmented fallback command:
+Segmented fallback command when streaming is unstable or the user wants safer micro-batches:
 
 ```powershell
-python scripts/provider_runtime.py --batch-size auto --micro-batch-size 10 --resume --cleanup
+python scripts/provider_runtime.py --batch-size auto --micro-batch-size 10 --no-stream --resume --cleanup
 ```
 
-Only after true streaming support is implemented and tested for the active provider, use:
+Equivalent explicit streaming command:
 
 ```powershell
 python scripts/provider_runtime.py --batch-size auto --stream --resume --cleanup
