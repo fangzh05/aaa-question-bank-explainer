@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+logs/
+outputs/
+knowledge_base/
+question_bank_config.json
+question_bank_config.yaml
+.env

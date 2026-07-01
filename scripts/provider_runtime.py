@@ -1,0 +1,770 @@
+"""Small runtime helpers for AAA题库解析大师.
+
+This file is intentionally tiny: provider choice, local knowledge lookup,
+web-search gating, and prompt assembly. It does not own the question-bank
+pipeline or generate full batches by itself.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable
+
+
+DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-flash"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEFAULT_TEMPERATURE = 0.2
+DEFAULT_TIMEOUT = 120
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_CONTEXT_CHARS = 5000
+THINKING_EFFORT = "high"
+LOG_ROTATE_BYTES = 5 * 1024 * 1024
+FIXED_PROMPT_PREFIX = """你是医学选择题考试解析助手。
+输出面向医学生刷题复习：保留原题，给出答案，解释题干关键词、正确项机制、错误项排除和一句话记忆。
+不要写“作为AI”。不要编造教材来源。资料不足、来源冲突或题目污染时标注“需人工核验”。
+默认使用高信息密度的 study-guide answer card 风格，不写百科式长文。
+"""
+
+
+@dataclass
+class ProviderResult:
+    provider: str
+    text: str
+    prompt: str
+    used_context: str
+    fallback_used: bool = False
+    partial_file: str = ""
+
+
+class AbortRequested(RuntimeError):
+    pass
+
+
+def _logs_dir(project_root: Path) -> Path:
+    path = project_root / "logs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def ensure_runtime_dirs(project_root: Path) -> None:
+    for rel in [
+        "logs",
+        "logs/archive",
+        "outputs",
+        "outputs/partial",
+        "outputs/batches",
+        "outputs/merged",
+        "outputs/final",
+        "outputs/archive",
+        "outputs/archive/partial_failed",
+        "outputs/archive/partial_passed",
+        "outputs/archive/batches_replaced",
+    ]:
+        (project_root / rel).mkdir(parents=True, exist_ok=True)
+
+
+def rotate_log(log_path: Path, max_archived_logs: int = 10) -> None:
+    if not log_path.exists() or log_path.stat().st_size <= LOG_ROTATE_BYTES:
+        return
+    archive_dir = log_path.parent / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    stem = log_path.stem
+    suffix = log_path.suffix or ".log"
+    existing = sorted(archive_dir.glob(f"{stem}.*{suffix}"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in existing[max_archived_logs - 1 :]:
+        old.unlink(missing_ok=True)
+    next_index = 1
+    used = {p.name for p in archive_dir.glob(f"{stem}.*{suffix}")}
+    while f"{stem}.{next_index:03d}{suffix}" in used:
+        next_index += 1
+    shutil.move(str(log_path), archive_dir / f"{stem}.{next_index:03d}{suffix}")
+
+
+def _append_log(project_root: Path, name: str, message: str, max_archived_logs: int = 10) -> None:
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    log_path = _logs_dir(project_root) / name
+    rotate_log(log_path, max_archived_logs)
+    log_path.open("a", encoding="utf-8").write(f"\n## {stamp}\n{message.strip()}\n")
+
+
+def _checkpoint_path(project_root: Path) -> Path:
+    ensure_runtime_dirs(project_root)
+    return project_root / "logs" / "checkpoint.json"
+
+
+def write_checkpoint(project_root: Path, **updates: str) -> None:
+    path = _checkpoint_path(project_root)
+    data = {
+        "mode": "",
+        "last_completed_batch": "",
+        "last_completed_question_id": "",
+        "current_partial_file": "",
+        "current_active_partial_file": "",
+        "next_question_id": "",
+        "updated_at": "",
+        "status": "running",
+    }
+    if path.exists():
+        data.update(json.loads(path.read_text(encoding="utf-8")))
+    data.update(updates)
+    if updates.get("current_partial_file") and not updates.get("current_active_partial_file"):
+        data["current_active_partial_file"] = updates["current_partial_file"]
+    if updates.get("current_active_partial_file") and not updates.get("current_partial_file"):
+        data["current_partial_file"] = updates["current_active_partial_file"]
+    data["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    append_checkpoint_history(project_root, data)
+
+
+def append_checkpoint_history(project_root: Path, data: dict) -> None:
+    ensure_runtime_dirs(project_root)
+    history = project_root / "logs" / "checkpoint_history.jsonl"
+    history.open("a", encoding="utf-8").write(json.dumps(data, ensure_ascii=False) + "\n")
+
+
+def read_checkpoint(project_root: Path) -> dict:
+    path = _checkpoint_path(project_root)
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_config(project_root: Path) -> dict:
+    """Load the minimal local config. Defaults keep web search off."""
+    config = {"enable_web_search": False, "keep_partial_after_success": False}
+    json_path = project_root / "question_bank_config.json"
+    yaml_path = project_root / "question_bank_config.yaml"
+    if json_path.exists():
+        loaded = json.loads(json_path.read_text(encoding="utf-8"))
+        config.update(loaded)
+    elif yaml_path.exists():
+        for line in yaml_path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"\s*(enable_web_search|keep_partial_after_success)\s*:\s*(true|false)\s*$", line, re.I)
+            if m:
+                config[m.group(1)] = m.group(2).lower() == "true"
+    return config
+
+
+def default_partial_file(project_root: Path, batch_id: str) -> Path:
+    ensure_runtime_dirs(project_root)
+    return project_root / "outputs" / "partial" / f"{batch_id}.partial.md"
+
+
+def default_done_file(project_root: Path, batch_id: str) -> Path:
+    ensure_runtime_dirs(project_root)
+    return project_root / "outputs" / "batches" / f"{batch_id}.done.md"
+
+
+def _batch_id_from_name(path: Path) -> str:
+    name = path.name
+    for suffix in (".partial.md", ".done.md"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return path.stem
+
+
+def _archive_name(path: Path, reason: str = "") -> str:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe_reason = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", reason).strip("_")
+    if safe_reason:
+        return f"{path.stem}.{safe_reason}.{stamp}{path.suffix}"
+    return f"{path.stem}.{stamp}{path.suffix}"
+
+
+def archive_file(path: Path, archive_dir: Path, reason: str = "") -> Path:
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    target = archive_dir / _archive_name(path, reason)
+    counter = 1
+    while target.exists():
+        target = archive_dir / f"{target.stem}.{counter}{target.suffix}"
+        counter += 1
+    shutil.move(str(path), target)
+    return target
+
+
+def enforce_retention(directory: Path, keep: int) -> None:
+    if keep < 0 or not directory.exists():
+        return
+    files = sorted((p for p in directory.iterdir() if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in files[keep:]:
+        old.unlink(missing_ok=True)
+
+
+def _best_partial(paths: list[Path]) -> Path:
+    return sorted(paths, key=lambda p: (p.stat().st_size, p.stat().st_mtime), reverse=True)[0]
+
+
+def cleanup_runtime_files(
+    project_root: Path | str,
+    keep_partial_after_success: bool = False,
+    max_failed_partials: int = 5,
+    max_replaced_batches: int = 3,
+    max_archived_logs: int = 10,
+    resume_all: bool = False,
+) -> None:
+    project_root = Path(project_root)
+    ensure_runtime_dirs(project_root)
+    partial_dir = project_root / "outputs" / "partial"
+    done_dir = project_root / "outputs" / "batches"
+    partial_failed = project_root / "outputs" / "archive" / "partial_failed"
+    partial_passed = project_root / "outputs" / "archive" / "partial_passed"
+    batches_replaced = project_root / "outputs" / "archive" / "batches_replaced"
+
+    for log_path in (project_root / "logs").glob("*.md"):
+        rotate_log(log_path, max_archived_logs)
+
+    partials_by_batch: dict[str, list[Path]] = {}
+    for partial in sorted(partial_dir.glob("*.partial.md")):
+        batch_id = _batch_id_from_name(partial)
+        done = done_dir / f"{batch_id}.done.md"
+        if done.exists():
+            if keep_partial_after_success:
+                archive_file(partial, partial_passed, "qa_passed")
+            else:
+                partial.unlink(missing_ok=True)
+            continue
+        partials_by_batch.setdefault(batch_id, []).append(partial)
+
+    for batch_id, paths in partials_by_batch.items():
+        if len(paths) <= 1:
+            continue
+        keep = _best_partial(paths)
+        for path in paths:
+            if path != keep:
+                archive_file(path, partial_failed, "duplicate_partial")
+
+    checkpoint = read_checkpoint(project_root)
+    active = checkpoint.get("current_active_partial_file") or checkpoint.get("current_partial_file") or ""
+    active_path = Path(active) if active else None
+    if active_path and not active_path.is_absolute():
+        active_path = project_root / active_path
+    remaining_partials = sorted(partial_dir.glob("*.partial.md"))
+    if active_path and not active_path.exists():
+        completed = sorted(done_dir.glob("*.done.md"))
+        last_completed = _batch_id_from_name(completed[-1]) if completed else ""
+        write_checkpoint(
+            project_root,
+            last_completed_batch=last_completed,
+            current_partial_file="",
+            current_active_partial_file="",
+            next_question_id="",
+            status="running",
+        )
+    elif not resume_all and len({_batch_id_from_name(p) for p in remaining_partials}) > 1:
+        preferred = active_path if active_path and active_path.exists() else _best_partial(remaining_partials)
+        for partial in remaining_partials:
+            if partial != preferred:
+                archive_file(partial, partial_failed, "orphan_partial")
+
+    enforce_retention(partial_failed, max_failed_partials)
+    enforce_retention(batches_replaced, max_replaced_batches)
+    enforce_retention(project_root / "logs" / "archive", max_archived_logs)
+
+
+def finalize_successful_batch(
+    project_root: Path | str,
+    batch_id: str,
+    text: str,
+    partial_file: Path | str | None = None,
+    keep_partial_after_success: bool = False,
+    max_replaced_batches: int = 3,
+) -> Path:
+    project_root = Path(project_root)
+    ensure_runtime_dirs(project_root)
+    done = default_done_file(project_root, batch_id)
+    if done.exists():
+        archive_file(done, project_root / "outputs" / "archive" / "batches_replaced", "rerun_replaced")
+    done.write_text(text, encoding="utf-8")
+    if partial_file:
+        partial = Path(partial_file)
+        if partial.exists():
+            if keep_partial_after_success:
+                archive_file(partial, project_root / "outputs" / "archive" / "partial_passed", "qa_passed")
+            else:
+                partial.unlink(missing_ok=True)
+    enforce_retention(project_root / "outputs" / "archive" / "batches_replaced", max_replaced_batches)
+    write_checkpoint(
+        project_root,
+        last_completed_batch=batch_id,
+        current_partial_file="",
+        current_active_partial_file="",
+        status="completed",
+    )
+    return done
+
+
+def check_abort(abort_file: Path | None) -> None:
+    if abort_file and abort_file.exists():
+        raise AbortRequested(f"abort file exists: {abort_file}")
+
+
+def choose_provider(env: dict | None = None) -> str:
+    env = os.environ if env is None else env
+    provider = "deepseek" if env.get("DEEPSEEK_API_KEY") else "gpt"
+    print(f"Using provider: {provider}")
+    return provider
+
+
+def extract_keywords(text: str, limit: int = 30) -> list[str]:
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9_+\-/]{1,}|[\u4e00-\u9fff]{2,}", text)
+    stop = {"答案", "解析", "原题", "下列", "关于", "正确", "不正确", "错误", "的是"}
+    seen: dict[str, int] = {}
+    for token in tokens:
+        if token in stop or len(token) > 24:
+            continue
+        candidates = [token]
+        if re.fullmatch(r"[\u4e00-\u9fff]+", token) and len(token) > 4:
+            # ponytail: cheap Chinese segmentation; enough for textbook snippet lookup.
+            candidates.extend(token[i : i + n] for n in (2, 3, 4) for i in range(0, len(token) - n + 1))
+        for candidate in candidates:
+            if candidate not in stop:
+                seen[candidate] = seen.get(candidate, 0) + 1
+    return [k for k, _ in sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]]
+
+
+def _chunks(text: str, size: int = 900) -> Iterable[str]:
+    for i in range(0, len(text), size):
+        chunk = text[i : i + size].strip()
+        if chunk:
+            yield chunk
+
+
+def retrieve_knowledge_context(
+    batch_text: str,
+    project_root: Path,
+    limit_chars: int = DEFAULT_CONTEXT_CHARS,
+) -> str:
+    kb_dir = project_root / "knowledge_base"
+    if not kb_dir.exists():
+        context = "未检索到额外参考资料"
+        _append_log(project_root, "retrieval_log.md", context)
+        return context
+
+    keywords = extract_keywords(batch_text)
+    scored: list[tuple[int, str, str]] = []
+    for file in sorted(kb_dir.rglob("*")):
+        if file.suffix.lower() not in {".txt", ".md"}:
+            continue
+        text = file.read_text(encoding="utf-8", errors="ignore")
+        for chunk in _chunks(text):
+            score = sum(chunk.count(k) for k in keywords)
+            if score:
+                scored.append((score, file.relative_to(project_root).as_posix(), chunk))
+
+    if not scored:
+        context = "未检索到额外参考资料"
+        _append_log(project_root, "retrieval_log.md", f"keywords: {', '.join(keywords)}\n{context}")
+        return context
+
+    out: list[str] = []
+    used = 0
+    for score, source, chunk in sorted(scored, key=lambda item: (-item[0], item[1])):
+        snippet = f"来源：{source}\n{chunk}"
+        if used + len(snippet) > limit_chars:
+            break
+        out.append(snippet)
+        used += len(snippet)
+
+    context = "\n\n---\n\n".join(out) or "未检索到额外参考资料"
+    _append_log(
+        project_root,
+        "retrieval_log.md",
+        f"keywords: {', '.join(keywords)}\nselected:\n"
+        + "\n".join(line.splitlines()[0] for line in out),
+    )
+    return context
+
+
+def build_prompt(batch_text: str, retrieved_context: str) -> str:
+    return FIXED_PROMPT_PREFIX + "\n" + build_dynamic_payload(batch_text, retrieved_context)
+
+
+def build_dynamic_payload(batch_text: str, retrieved_context: str, batch_range: str = "") -> str:
+    return f"""---DYNAMIC_BATCH_PAYLOAD_START---
+
+【本批题目范围】
+{batch_range or "未指定"}
+
+【参考资料】
+{retrieved_context}
+
+【原题与原答案】
+{batch_text}
+
+【本批输出要求】
+只输出本批题目的解析正文。不要重述系统规则。不要输出未请求的项目说明。
+请优先依据参考资料和原题答案进行解析。
+如果参考资料不足，再根据医学知识推理。
+如果存在不确定或冲突，标注“需人工核验”。
+
+---DYNAMIC_BATCH_PAYLOAD_END---
+"""
+
+
+def should_web_search(config: dict, retrieved_context: str, provider_uncertain: bool, batch_text: str) -> bool:
+    if not config.get("enable_web_search", False):
+        return False
+    if retrieved_context == "未检索到额外参考资料" or provider_uncertain:
+        return True
+    volatile = "指南|药物|用法|剂量|诊疗标准|诊断标准|治疗标准|最新|更新|禁忌证|适应证"
+    return re.search(volatile, batch_text) is not None
+
+
+def should_enable_thinking(batch_text: str, retrieved_context: str) -> bool:
+    if retrieved_context == "未检索到额外参考资料":
+        return True
+    risky = "拿不准|不确定|待核验|需人工核验|冲突|指南|药物|用法|剂量|诊疗标准|诊断标准|治疗标准|最新|更新"
+    return re.search(risky, batch_text) is not None
+
+
+def choose_batch_size(
+    exam_mode: bool,
+    high_risk: bool,
+    previous_output_tokens: int = 0,
+    previous_batch_failed_qa: bool = False,
+    strict_reference_mode: bool = False,
+) -> int:
+    if high_risk:
+        return 20
+    if previous_batch_failed_qa:
+        return 50
+    if previous_output_tokens > 90_000:
+        return 60
+    if strict_reference_mode:
+        return 50
+    return 100 if exam_mode else 50
+
+
+def split_micro_batches(batch_text: str, micro_batch_size: int = 10) -> list[str]:
+    if micro_batch_size <= 0:
+        return [batch_text]
+    lines = batch_text.splitlines()
+    questions: list[list[str]] = []
+    current: list[str] = []
+    heading = re.compile(r"^\s*(?:#{1,3}\s+)?(?:【[^】]{1,80}】|第\s*\d+\s*题|[A-Z]{0,4}-?\d{1,5}[\.、\)]|\d{1,5}[\.、\)])")
+    for line in lines:
+        if heading.match(line) and current:
+            questions.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        questions.append(current)
+    if len(questions) <= 1:
+        return [batch_text]
+
+    batches: list[str] = []
+    for start in range(0, len(questions), micro_batch_size):
+        group = questions[start : start + micro_batch_size]
+        batches.append("\n".join("\n".join(q).strip() for q in group if q).strip())
+    return [b for b in batches if b]
+
+
+def log_web_reference_decision(project_root: Path, allowed: bool, reason: str) -> None:
+    _append_log(project_root, "web_reference_log.md", f"allowed: {allowed}\nreason: {reason}")
+
+
+def build_deepseek_payload(
+    prompt: str,
+    model: str,
+    enable_thinking: bool = False,
+    stream: bool = True,
+) -> dict:
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": DEFAULT_TEMPERATURE,
+        "stream": stream,
+    }
+    if enable_thinking:
+        payload["thinking"] = {"type": "enabled"}
+        payload["reasoning_effort"] = THINKING_EFFORT
+    return payload
+
+
+def _read_streaming_response(resp, partial_file: Path | None, abort_file: Path | None) -> str:
+    text_parts: list[str] = []
+    handle = None
+    if partial_file:
+        partial_file.parent.mkdir(parents=True, exist_ok=True)
+        handle = partial_file.open("a", encoding="utf-8")
+    try:
+        for raw_line in resp:
+            check_abort(abort_file)
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            body = json.loads(data)
+            delta = body.get("choices", [{}])[0].get("delta", {})
+            chunk = delta.get("content", "")
+            if not chunk:
+                continue
+            print(chunk, end="", flush=True)
+            text_parts.append(chunk)
+            if handle:
+                handle.write(chunk)
+                handle.flush()
+    finally:
+        if handle:
+            handle.close()
+    return "".join(text_parts)
+
+
+def _call_deepseek(
+    prompt: str,
+    env: dict | None = None,
+    enable_thinking: bool = False,
+    stream: bool = True,
+    partial_file: Path | None = None,
+    abort_file: Path | None = None,
+) -> str:
+    env = os.environ if env is None else env
+    api_key = env["DEEPSEEK_API_KEY"]
+    model = env.get("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL)
+    payload = build_deepseek_payload(prompt, model, enable_thinking, stream)
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{DEEPSEEK_BASE_URL}/chat/completions",
+        data=data,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    last_error = None
+    for _ in range(DEFAULT_MAX_RETRIES):
+        try:
+            with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT) as resp:
+                if stream:
+                    return _read_streaming_response(resp, partial_file, abort_file)
+                body = json.loads(resp.read().decode("utf-8"))
+                text = body["choices"][0]["message"]["content"]
+                if partial_file:
+                    partial_file.parent.mkdir(parents=True, exist_ok=True)
+                    partial_file.write_text(text, encoding="utf-8")
+                return text
+        except (urllib.error.URLError, KeyError, json.JSONDecodeError) as exc:
+            last_error = exc
+    raise RuntimeError(f"DeepSeek request failed: {last_error}")
+
+
+def generate_batch_explanation(
+    batch_text: str,
+    project_root: Path | str = ".",
+    env: dict | None = None,
+    deepseek_client: Callable[[str], str] | None = None,
+    gpt_client: Callable[[str], str] | None = None,
+    stream: bool = True,
+    batch_id: str = "batch",
+    abort_file: Path | str | None = None,
+) -> ProviderResult:
+    project_root = Path(project_root)
+    env = os.environ if env is None else env
+    ensure_runtime_dirs(project_root)
+    retrieved = retrieve_knowledge_context(batch_text, project_root)
+    prompt = build_prompt(batch_text, retrieved)
+    provider = choose_provider(env)
+    enable_thinking = should_enable_thinking(batch_text, retrieved)
+    partial_file = default_partial_file(project_root, batch_id)
+    abort_path = Path(abort_file) if abort_file else project_root / "logs" / "abort.flag"
+    write_checkpoint(project_root, current_partial_file=str(partial_file), mode="choice_exam", status="running")
+
+    if provider == "deepseek":
+        try:
+            text = (
+                deepseek_client(prompt)
+                if deepseek_client
+                else _call_deepseek(prompt, env, enable_thinking, stream, partial_file, abort_path)
+            )
+            if enable_thinking:
+                _append_log(project_root, "provider_log.md", "DeepSeek thinking enabled: reasoning_effort=high")
+            return ProviderResult("deepseek", text, prompt, retrieved, partial_file=str(partial_file))
+        except (AbortRequested, KeyboardInterrupt) as exc:
+            _append_log(project_root, "provider_log.md", f"Generation interrupted: {exc}")
+            write_checkpoint(project_root, current_partial_file=str(partial_file), status="interrupted")
+            raise
+        except Exception as exc:  # Keep fallback explicit; never silently swallow.
+            _append_log(project_root, "provider_log.md", f"DeepSeek error: {exc}")
+            print("DeepSeek failed, fallback to GPT.")
+
+    text = gpt_client(prompt) if gpt_client else prompt
+    partial_file.write_text(text, encoding="utf-8")
+    return ProviderResult("gpt", text, prompt, retrieved, fallback_used=(provider == "deepseek"), partial_file=str(partial_file))
+
+
+def generate_segmented_non_streaming(
+    batch_text: str,
+    project_root: Path | str = ".",
+    env: dict | None = None,
+    deepseek_client: Callable[[str], str] | None = None,
+    gpt_client: Callable[[str], str] | None = None,
+    batch_id: str = "batch",
+    micro_batch_size: int = 10,
+    abort_file: Path | str | None = None,
+    keep_partial_after_success: bool = False,
+    max_replaced_batches: int = 3,
+) -> ProviderResult:
+    project_root = Path(project_root)
+    ensure_runtime_dirs(project_root)
+    abort_path = Path(abort_file) if abort_file else project_root / "logs" / "abort.flag"
+    micro_batches = split_micro_batches(batch_text, micro_batch_size)
+    logical_partial = default_partial_file(project_root, batch_id)
+    completed_text: list[str] = []
+    prompt_used = ""
+    context_used = ""
+    provider_used = "gpt"
+    fallback_used = False
+
+    for index, micro_text in enumerate(micro_batches, start=1):
+        check_abort(abort_path)
+        micro_id = f"{batch_id}_micro{index:03d}"
+        micro_done = default_done_file(project_root, micro_id)
+        if micro_done.exists():
+            completed_text.append(micro_done.read_text(encoding="utf-8"))
+            write_checkpoint(
+                project_root,
+                last_completed_batch=micro_id,
+                current_partial_file=str(logical_partial),
+                current_active_partial_file=str(logical_partial),
+                status="running",
+            )
+            continue
+
+        result = generate_batch_explanation(
+            micro_text,
+            project_root,
+            env=env,
+            deepseek_client=deepseek_client,
+            gpt_client=gpt_client,
+            stream=False,
+            batch_id=micro_id,
+            abort_file=abort_path,
+        )
+        provider_used = result.provider
+        fallback_used = fallback_used or result.fallback_used
+        prompt_used = result.prompt
+        context_used = result.used_context
+        finalize_successful_batch(
+            project_root,
+            micro_id,
+            result.text,
+            partial_file=result.partial_file,
+            keep_partial_after_success=keep_partial_after_success,
+            max_replaced_batches=max_replaced_batches,
+        )
+        completed_text.append(result.text)
+        logical_partial.write_text("\n\n".join(completed_text), encoding="utf-8")
+        write_checkpoint(
+            project_root,
+            last_completed_batch=micro_id,
+            current_partial_file=str(logical_partial),
+            current_active_partial_file=str(logical_partial),
+            status="running",
+        )
+
+    text = "\n\n".join(completed_text)
+    final_done = finalize_successful_batch(
+        project_root,
+        batch_id,
+        text,
+        partial_file=logical_partial,
+        keep_partial_after_success=keep_partial_after_success,
+        max_replaced_batches=max_replaced_batches,
+    )
+    return ProviderResult(provider_used, text, prompt_used, context_used, fallback_used, partial_file=str(final_done))
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--project-root", default=".")
+    parser.add_argument("--input")
+    parser.add_argument("--batch-id", default="batch")
+    parser.add_argument("--stream", action="store_true", default=False)
+    parser.add_argument("--no-stream", dest="stream", action="store_false")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--batch-size", default="auto")
+    parser.add_argument("--micro-batch-size", type=int, default=10)
+    parser.add_argument("--exam-mode", action="store_true")
+    parser.add_argument("--abort-file", default="logs/abort.flag")
+    parser.add_argument("--cleanup", dest="cleanup", action="store_true", default=True)
+    parser.add_argument("--no-cleanup", dest="cleanup", action="store_false")
+    parser.add_argument("--keep-partial-after-success", action="store_true")
+    parser.add_argument("--max-failed-partials", type=int, default=5)
+    parser.add_argument("--max-replaced-batches", type=int, default=3)
+    parser.add_argument("--max-archived-logs", type=int, default=10)
+    parser.add_argument("--resume-all", action="store_true")
+    args = parser.parse_args(argv)
+
+    root = Path(args.project_root)
+    ensure_runtime_dirs(root)
+    config = load_config(root)
+    keep_partial_after_success = args.keep_partial_after_success or bool(
+        config.get("keep_partial_after_success", False)
+    )
+    if args.cleanup:
+        cleanup_runtime_files(
+            root,
+            keep_partial_after_success=keep_partial_after_success,
+            max_failed_partials=args.max_failed_partials,
+            max_replaced_batches=args.max_replaced_batches,
+            max_archived_logs=args.max_archived_logs,
+            resume_all=args.resume_all,
+        )
+    if args.batch_size == "auto":
+        size = choose_batch_size(args.exam_mode, high_risk=False)
+        _append_log(root, "provider_log.md", f"auto batch size: {size}")
+    if args.resume:
+        _append_log(root, "provider_log.md", f"resume checkpoint: {read_checkpoint(root)}")
+
+    batch_text = Path(args.input).read_text(encoding="utf-8") if args.input else sys.stdin.read()
+    abort_file = Path(args.abort_file)
+    if not abort_file.is_absolute():
+        abort_file = root / abort_file
+    try:
+        if args.stream:
+            result = generate_batch_explanation(
+                batch_text,
+                root,
+                stream=True,
+                batch_id=args.batch_id,
+                abort_file=abort_file,
+            )
+            finalize_successful_batch(
+                root,
+                args.batch_id,
+                result.text,
+                partial_file=result.partial_file,
+                keep_partial_after_success=keep_partial_after_success,
+                max_replaced_batches=args.max_replaced_batches,
+            )
+        else:
+            _append_log(root, "provider_log.md", f"segmented non-streaming fallback: micro_batch_size={args.micro_batch_size}")
+            generate_segmented_non_streaming(
+                batch_text,
+                root,
+                batch_id=args.batch_id,
+                micro_batch_size=args.micro_batch_size,
+                abort_file=abort_file,
+                keep_partial_after_success=keep_partial_after_success,
+                max_replaced_batches=args.max_replaced_batches,
+            )
+        return 0
+    except (AbortRequested, KeyboardInterrupt) as exc:
+        _append_log(root, "provider_log.md", f"aborted: {exc}")
+        write_checkpoint(root, status="interrupted")
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
