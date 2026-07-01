@@ -50,10 +50,12 @@ When rules conflict, follow this order:
 
 1. Explicit user request, unless it violates source, safety, or reliability rules.
 2. Core Rule, source reliability, uncertainty marking, and no-fake-citation rules.
-3. Deliverable requirement: PDF/Docx/Markdown/file output.
-4. Full-project mode and resume/ledger/merge requirements.
-5. Choice Exam Mode compression rules.
-6. Default Answer Style.
+3. Provider/runtime requirement: when explanation text must be generated or repaired and `DEEPSEEK_API_KEY` exists, try DeepSeek first for weak/missing explanations, then allow logged fallback to GPT/current-model if DeepSeek fails. Source extraction is evidence retrieval, not provider generation.
+4. Deliverable requirement: PDF/Docx/Markdown/file output.
+5. Full-project mode and resume/ledger/merge requirements.
+6. Choice Exam Mode compression rules.
+7. Real-time visibility/open-artifact requirement when requested by the user.
+8. Default Answer Style.
 
 If the user requests both Choice Exam Mode and PDF/reference-heavy output, use Choice Exam Mode for per-question explanation density, but keep PDF structure, ledger, source markers, QA, and final review tables.
 
@@ -102,6 +104,30 @@ Never invent page numbers, chapters, standards, dosages, thresholds, mechanisms,
 
 Do not treat ChatGPT/GPT web answers as evidence. The current Codex model may draft explanations, but final answers must be checked against uploaded textbooks or authoritative sources. If the user explicitly asks to use a logged-in web ChatGPT session and browser tools are available, use it only as a drafting aid; re-check every medical claim against sources before delivery.
 
+## Provider Preference and Source Extraction Boundary
+
+Source extraction and provider generation are separate steps.
+
+- Extracting original questions, original answers, textbook passages, or original `试题分析` from uploaded/OCR materials counts only as evidence retrieval.
+- A question is not complete if its explanation is missing, only a bare answer, a placeholder such as `原书 OCR 中未定位到展开的试题分析`, or a generic memory sentence.
+- If a question already has a real, source-backed explanation from uploaded/OCR materials, it can be delivered without DeepSeek rewriting.
+- If a question lacks a real explanation after source retrieval and `DEEPSEEK_API_KEY` exists, try DeepSeek first to generate or repair that explanation.
+- If DeepSeek fails, do not silently hide it. Log the error, print `DeepSeek failed, fallback to GPT.`, then fall back to GPT/current-model unless the user explicitly requested DeepSeek-only.
+- Final outputs must report provider usage counts, for example: `原书解析 N 题，DeepSeek 补充 M 题，GPT fallback F 题，人工核对 K 题`.
+
+## Real-Time Visibility and Open Artifacts
+
+When the user asks for `实时展示`, `实时输出`, `打开`, `边跑边看`, or similar:
+
+- Do not run long generation silently, but prefer PowerShell/terminal progress and file logs over repeated Codex chat messages.
+- Before each batch or micro-batch, print one terse PowerShell/console line with provider, model, batch/range, completed/total count, and output file being updated.
+- Keep Codex chat updates sparse: announce start, meaningful milestones, blockers, and final paths. Do not stream every question or every progress line into chat.
+- Prefer streaming provider output when implemented and verified. If streaming is unavailable, use segmented fallback and show progress after every completed micro-batch.
+- Flush partial Markdown/JSONL/log output to disk after each completed micro-batch. Never wait until the full book is finished to create the first readable artifact.
+- Maintain a visible progress log such as `logs/provider_log.md` or `logs/progress.md` with timestamps, provider name, model, question range, status, and saved file path.
+- If the user wants to monitor progress, point them to the terminal/log file instead of pasting long progress into the conversation.
+- If the user explicitly asks to open the result, open or display the generated artifact with the available app/browser/file-viewing tool after it is created, and still provide clickable final paths.
+- If opening a GUI/file viewer requires approval or is unavailable, state that clearly and provide the exact artifact path plus the latest verified status.
 ## Provider Runtime
 
 When code execution is part of the workflow, use `scripts/provider_runtime.py` as the minimal provider boundary for generating batch explanation text. Do not rewrite the pipeline around it.

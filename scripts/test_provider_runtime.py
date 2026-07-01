@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import tempfile
 from pathlib import Path
 
@@ -88,6 +90,14 @@ def test_web_search_gate() -> None:
     assert rt.should_web_search({"enable_web_search": True}, "资料", False, "药物剂量最新指南") is True
 
 
+def test_emit_progress_logs_short_line() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        line = rt.emit_progress(root, "deepseek", "deepseek-v4-flash", "IM-0001-0010", 10, 100, "out.md")
+        assert "provider=deepseek" in line
+        assert "progress=10/100" in (root / "logs" / "progress.md").read_text(encoding="utf-8")
+
+
 def test_deepseek_thinking_payload_for_uncertain_questions() -> None:
     payload = rt.build_deepseek_payload("题目待核验", "deepseek-v4-flash", enable_thinking=True)
     assert payload["thinking"] == {"type": "enabled"}
@@ -95,6 +105,24 @@ def test_deepseek_thinking_payload_for_uncertain_questions() -> None:
     assert payload["stream"] is True
     assert rt.should_enable_thinking("本题需人工核验", "资料") is True
     assert rt.should_enable_thinking("普通稳定题", "资料") is False
+
+
+def test_streaming_response_writes_answer_chunks_only() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        partial = root / "partial.md"
+        resp = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"internal reasoning"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"答案："}}]}\n\n'.encode("utf-8"),
+            'data: {"choices":[{"delta":{"content":"E"}}]}\n\n'.encode("utf-8"),
+            b"data: [DONE]\n\n",
+        ]
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            text = rt._read_streaming_response(resp, partial, root / "abort.flag")
+        assert text == "答案：E"
+        assert capture.getvalue() == "答案：E"
+        assert partial.read_text(encoding="utf-8") == "答案：E"
 
 
 def test_fixed_prefix_and_dynamic_payload() -> None:

@@ -607,6 +607,25 @@ def log_web_reference_decision(project_root: Path, allowed: bool, reason: str) -
     _append_log(project_root, "web_reference_log.md", f"allowed: {allowed}\nreason: {reason}")
 
 
+def emit_progress(
+    project_root: Path,
+    provider: str,
+    model: str,
+    question_range: str,
+    completed: int,
+    total: int,
+    output_file: str,
+    status: str = "running",
+) -> str:
+    line = (
+        f"[{status}] provider={provider} model={model} "
+        f"range={question_range} progress={completed}/{total} file={output_file}"
+    )
+    print(line, flush=True)
+    _append_log(project_root, "progress.md", line)
+    return line
+
+
 def build_deepseek_payload(
     prompt: str,
     model: str,
@@ -701,6 +720,10 @@ def generate_batch_explanation(
     stream: bool = True,
     batch_id: str = "batch",
     abort_file: Path | str | None = None,
+    question_range: str | None = None,
+    completed: int = 0,
+    total: int = 1,
+    emit_progress_line: bool = True,
 ) -> ProviderResult:
     project_root = Path(project_root)
     env = os.environ if env is None else env
@@ -712,6 +735,10 @@ def generate_batch_explanation(
     partial_file = default_partial_file(project_root, batch_id)
     abort_path = Path(abort_file) if abort_file else project_root / "logs" / "abort.flag"
     write_checkpoint(project_root, current_partial_file=str(partial_file), mode="choice_exam", status="running")
+    provider_model = env.get("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL) if provider == "deepseek" else "current-model"
+    progress_range = question_range or batch_id
+    if emit_progress_line:
+        emit_progress(project_root, provider, provider_model, progress_range, completed, total, str(partial_file), "start")
 
     if provider == "deepseek":
         try:
@@ -722,6 +749,8 @@ def generate_batch_explanation(
             )
             if enable_thinking:
                 _append_log(project_root, "provider_log.md", "DeepSeek thinking enabled: reasoning_effort=high")
+            if emit_progress_line:
+                emit_progress(project_root, "deepseek", provider_model, progress_range, min(completed + 1, total), total, str(partial_file), "done")
             return ProviderResult("deepseek", text, prompt, retrieved, partial_file=str(partial_file))
         except (AbortRequested, KeyboardInterrupt) as exc:
             _append_log(project_root, "provider_log.md", f"Generation interrupted: {exc}")
@@ -733,6 +762,8 @@ def generate_batch_explanation(
 
     text = gpt_client(prompt) if gpt_client else prompt
     partial_file.write_text(text, encoding="utf-8")
+    if emit_progress_line:
+        emit_progress(project_root, "gpt", "current-model", progress_range, min(completed + 1, total), total, str(partial_file), "done")
     return ProviderResult("gpt", text, prompt, retrieved, fallback_used=(provider == "deepseek"), partial_file=str(partial_file))
 
 
@@ -792,6 +823,9 @@ def generate_segmented_non_streaming(
             stream=False,
             batch_id=micro_id,
             abort_file=abort_path,
+            question_range=micro_id,
+            completed=index - 1,
+            total=len(micro_batches),
         )
         provider_used = result.provider
         fallback_used = fallback_used or result.fallback_used
