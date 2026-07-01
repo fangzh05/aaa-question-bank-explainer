@@ -188,6 +188,48 @@ At startup, inspect the question ledger, `outputs/batches/`, `outputs/partial/`,
 - Do not rewrite QA-passed old batches.
 - Merge only from the latest verified merge file; do not rebuild from raw old batches and reintroduce repaired errors.
 
+## Question Ledger JSONL Schema
+
+The canonical question ledger is always JSONL, not Markdown, CSV, XLSX, or a prose table.
+
+- Fixed path: `outputs/ledger/question_ledger.jsonl`
+- Encoding: UTF-8
+- Shape: one JSON object per line, one current record per question.
+- Key uniqueness: `qid` must be unique. Do not keep multiple current rows for the same `qid`.
+- Historical changes, if needed, go to `outputs/ledger/question_ledger_history.jsonl`; history does not drive resume, merge, QA, or statistics.
+- Review tables in the PDF/Markdown are derived from the JSONL ledger; they are not the canonical ledger.
+- Do not put the whole ledger into the prompt fixed prefix. For a batch prompt, include only the relevant batch rows in the dynamic payload when needed.
+
+Required fields and types:
+
+```json
+{
+  "qid": "string, stable non-empty id such as IM-0001",
+  "original_number": "string|null",
+  "source_file": "string|null",
+  "source_page": "integer|null",
+  "type": "A1|A2|A3/A4|B1|判断题|填空题|名词解释|简答题|病例分析|问答题|其他",
+  "stem": "string",
+  "options": {"A": "string"},
+  "provided_answer": "string|null",
+  "final_answer": "string|null",
+  "evidence_status": "not_started|retrieved|missing|conflict|external_needed|verified|manual_review",
+  "explanation_status": "not_started|drafted|qa_passed|needs_repair|manual_review",
+  "qa_flags": ["string"],
+  "duplicate_of": "string|null",
+  "created_at": "ISO-8601 string",
+  "updated_at": "ISO-8601 string"
+}
+```
+
+Rules:
+
+- `options` is an object keyed by option letter for choice questions, for example `{"A":"...","B":"..."}`. For non-choice questions, use `{}`.
+- `provided_answer` records the uploaded/original answer when present; `final_answer` records the checked answer after evidence review.
+- If a question is duplicated, keep its own row, set `duplicate_of` to the first complete `qid`, and keep `explanation_status` as `manual_review` or `qa_passed` only after the duplicate relationship is checked.
+- `qa_flags` must use short machine-checkable strings such as `ocr_unclear`, `answer_conflict`, `source_missing`, `needs_guideline_check`, `duplicate`, `similar_question`, `mixed_subject`.
+- Resume, merge, QA, and statistics must read `question_ledger.jsonl`; a Markdown overview table is only a rendered report.
+
 ## Resume File Lifecycle and Cleanup
 
 断点续跑文件必须有明确生命周期，不能无限累积。
@@ -313,30 +355,33 @@ Key principle: `outputs/partial/` is temporary resumable state, `logs/checkpoint
 
 ## Staged Acceptance Levels
 
-Level 1 minimal acceptable implementation:
+Level 1 minimal acceptable implementation is accepted only when these checks pass:
 
-- Adaptive Batch Sizing written into `SKILL.md`.
-- Prompt Cache Maximization Protocol written into `SKILL.md`.
-- Lightweight Direct Mode written into `SKILL.md`.
-- Segmented non-streaming fallback implemented or documented.
-- Checkpoint updates after each completed micro-batch.
-- Ctrl+C at least does not delete already completed micro-batch files.
+- `quick_validate.py` passes for the skill directory.
+- `test_auto_batch_size` passes, proving Adaptive Batch Sizing is executable logic or explicitly documented.
+- `test_fixed_prefix_and_dynamic_payload` passes, proving Prompt Cache Maximization keeps fixed prefix separate from dynamic batch payload.
+- `Lightweight Direct Mode`, `Provider Capability Fallback`, and `Question Ledger JSONL Schema` exist in `SKILL.md`.
+- `test_resume_interrupt_preserves_completed_micro_batch` passes, proving an interrupted segmented non-streaming run does not delete or overwrite the completed micro-batch and leaves `checkpoint.next_question_id` pointing at the first unfinished micro-batch.
+- A Ctrl+C or `KeyboardInterrupt` test must show completed micro-batch `.done.md` files remain on disk.
 
-Level 2 improved implementation:
+Level 2 improved implementation is accepted only when Level 1 passes plus:
 
-- `--resume` works from checkpoint.
-- `outputs/partial/` cleanup works.
-- `logs/checkpoint.json` uses single-file overwrite updates.
-- QA-passed batch writes `.done.md`.
-- Failed partial files do not accumulate indefinitely.
+- `test_partial_checkpoint_and_abort_helpers` passes, proving `logs/checkpoint.json` is a single current state file and `checkpoint_history.jsonl` is separate history.
+- `test_cleanup_removes_successful_partial` passes, proving `outputs/partial/` does not retain a partial after its matching `.done.md` exists.
+- `test_finalize_archives_replaced_done_and_cleans_partial` passes, proving a rerun does not overwrite an old `.done.md` without archiving it first.
+- `test_keep_successful_partial_after_success` passes, proving successful partial retention is controlled by explicit configuration.
+- `test_question_ledger_schema_jsonl` passes, proving `outputs/ledger/question_ledger.jsonl` is JSONL with the fixed field order and not a Markdown table.
+- `test_question_ledger_rejects_duplicate_qid` passes, proving the canonical ledger cannot contain duplicate current `qid` rows.
+- `test_merge_reads_done_only` passes, proving merge inputs come only from `outputs/batches/*.done.md`, never from `.partial.md`.
+- `test_log_rotation_keeps_archived_logs` passes, proving archived logs are bounded.
 
-Level 3 full implementation:
+Level 3 full implementation is accepted only when Level 1 and Level 2 pass plus all streaming-specific tests exist and pass:
 
-- True `stream=true` support.
-- Real-time console output.
-- Chunk flush every 1-3 seconds.
-- Abort flag checked during generation.
-- Deterministic runtime QA checks during stream.
+- A real provider or mocked HTTP streaming test proves `stream=true` is sent to the provider and chunks are printed in real time.
+- A chunk-flush test proves partial output is flushed to disk every 1-3 seconds or every received chunk, whichever is easier to verify.
+- An abort-flag streaming test proves `logs/abort.flag` stops generation without deleting already flushed partial text.
+- Deterministic runtime QA stream tests cover repeated heading, outside-assigned-range output, and non-answer-text hard failure.
+- A provider capability test proves the runtime falls back to segmented non-streaming when streaming is unavailable or unverified.
 
 Do not report Level 3 support unless it is genuinely implemented and tested.
 
@@ -433,8 +478,8 @@ Do not save effort by weakening the answer. Concise means dense and useful, not 
 Use this protocol for large question banks, especially when there are more than 30 questions, mixed file sources, OCR input, or a requested PDF.
 
 1. Start with a question ledger, not direct final writing.
-   - Track every question with: ID, type, source location, answer status, evidence status, explanation status, and review flags.
-   - Status values should be explicit: `未处理`, `已取证`, `已解析`, `需人工核对`, `重复题`, `相似题`.
+   - Use the fixed JSONL ledger at `outputs/ledger/question_ledger.jsonl`.
+   - Track every question with the exact fields and status enums from Question Ledger JSONL Schema.
    - Do not let any question disappear because the batch is large.
 
 2. Do a style calibration pass.
@@ -578,7 +623,7 @@ Use the fully labeled structure below only when:
 2. Build a question ledger before writing explanations.
    - Assign stable IDs when original numbers are missing.
    - Keep original question order.
-   - Record: question ID, type, stem, options, original answer if present, source file/page if known, OCR uncertainty, duplicate/similar-question notes, completion status, evidence status, and review flags.
+   - Write the canonical ledger to `outputs/ledger/question_ledger.jsonl` with the exact JSONL schema above.
    - Detect repeated or near-repeated questions. Keep the first complete version and mark later ones as `重复题` or `相似题`.
 
 3. Retrieve textbook evidence per question.

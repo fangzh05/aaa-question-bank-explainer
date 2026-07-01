@@ -29,6 +29,52 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_CONTEXT_CHARS = 5000
 THINKING_EFFORT = "high"
 LOG_ROTATE_BYTES = 5 * 1024 * 1024
+LEDGER_FIELDS = [
+    "qid",
+    "original_number",
+    "source_file",
+    "source_page",
+    "type",
+    "stem",
+    "options",
+    "provided_answer",
+    "final_answer",
+    "evidence_status",
+    "explanation_status",
+    "qa_flags",
+    "duplicate_of",
+    "created_at",
+    "updated_at",
+]
+QUESTION_TYPES = {
+    "A1",
+    "A2",
+    "A3/A4",
+    "B1",
+    "判断题",
+    "填空题",
+    "名词解释",
+    "简答题",
+    "病例分析",
+    "问答题",
+    "其他",
+}
+EVIDENCE_STATUSES = {
+    "not_started",
+    "retrieved",
+    "missing",
+    "conflict",
+    "external_needed",
+    "verified",
+    "manual_review",
+}
+EXPLANATION_STATUSES = {
+    "not_started",
+    "drafted",
+    "qa_passed",
+    "needs_repair",
+    "manual_review",
+}
 FIXED_PROMPT_PREFIX = """你是医学选择题考试解析助手。
 输出面向医学生刷题复习：保留原题，给出答案，解释题干关键词、正确项机制、错误项排除和一句话记忆。
 不要写“作为AI”。不要编造教材来源。资料不足、来源冲突或题目污染时标注“需人工核验”。
@@ -61,6 +107,7 @@ def ensure_runtime_dirs(project_root: Path) -> None:
         "logs",
         "logs/archive",
         "outputs",
+        "outputs/ledger",
         "outputs/partial",
         "outputs/batches",
         "outputs/merged",
@@ -163,6 +210,88 @@ def default_partial_file(project_root: Path, batch_id: str) -> Path:
 def default_done_file(project_root: Path, batch_id: str) -> Path:
     ensure_runtime_dirs(project_root)
     return project_root / "outputs" / "batches" / f"{batch_id}.done.md"
+
+
+def question_ledger_file(project_root: Path) -> Path:
+    ensure_runtime_dirs(project_root)
+    return project_root / "outputs" / "ledger" / "question_ledger.jsonl"
+
+
+def validate_ledger_record(record: dict) -> dict:
+    missing = [field for field in LEDGER_FIELDS if field not in record]
+    if missing:
+        raise ValueError(f"ledger record missing fields: {', '.join(missing)}")
+    extra = [field for field in record if field not in LEDGER_FIELDS]
+    if extra:
+        raise ValueError(f"ledger record has unknown fields: {', '.join(extra)}")
+    if not isinstance(record["qid"], str) or not record["qid"].strip():
+        raise ValueError("ledger qid must be a non-empty string")
+    if record["original_number"] is not None and not isinstance(record["original_number"], str):
+        raise ValueError("ledger original_number must be string or null")
+    if record["source_file"] is not None and not isinstance(record["source_file"], str):
+        raise ValueError("ledger source_file must be string or null")
+    if record["source_page"] is not None and not isinstance(record["source_page"], int):
+        raise ValueError("ledger source_page must be integer or null")
+    if record["type"] not in QUESTION_TYPES:
+        raise ValueError(f"ledger type must be one of: {', '.join(sorted(QUESTION_TYPES))}")
+    if not isinstance(record["stem"], str):
+        raise ValueError("ledger stem must be a string")
+    if not isinstance(record["options"], dict):
+        raise ValueError("ledger options must be an object")
+    if record["provided_answer"] is not None and not isinstance(record["provided_answer"], str):
+        raise ValueError("ledger provided_answer must be string or null")
+    if record["final_answer"] is not None and not isinstance(record["final_answer"], str):
+        raise ValueError("ledger final_answer must be string or null")
+    if record["evidence_status"] not in EVIDENCE_STATUSES:
+        raise ValueError(f"ledger evidence_status must be one of: {', '.join(sorted(EVIDENCE_STATUSES))}")
+    if record["explanation_status"] not in EXPLANATION_STATUSES:
+        raise ValueError(
+            f"ledger explanation_status must be one of: {', '.join(sorted(EXPLANATION_STATUSES))}"
+        )
+    if not isinstance(record["qa_flags"], list) or not all(isinstance(flag, str) for flag in record["qa_flags"]):
+        raise ValueError("ledger qa_flags must be an array of strings")
+    if record["duplicate_of"] is not None and not isinstance(record["duplicate_of"], str):
+        raise ValueError("ledger duplicate_of must be string or null")
+    if not isinstance(record["created_at"], str) or not isinstance(record["updated_at"], str):
+        raise ValueError("ledger timestamps must be strings")
+    return {field: record[field] for field in LEDGER_FIELDS}
+
+
+def write_question_ledger(project_root: Path | str, records: list[dict]) -> Path:
+    project_root = Path(project_root)
+    seen: set[str] = set()
+    clean_records: list[dict] = []
+    for record in records:
+        clean = validate_ledger_record(record)
+        if clean["qid"] in seen:
+            raise ValueError(f"duplicate qid in ledger: {clean['qid']}")
+        seen.add(clean["qid"])
+        clean_records.append(clean)
+    path = question_ledger_file(project_root)
+    tmp = path.with_suffix(".jsonl.tmp")
+    tmp.write_text(
+        "".join(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n" for record in clean_records),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+    return path
+
+
+def read_question_ledger(project_root: Path | str) -> list[dict]:
+    path = question_ledger_file(Path(project_root))
+    if not path.exists():
+        return []
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    qids = [record.get("qid") for record in records]
+    if len(qids) != len(set(qids)):
+        raise ValueError("duplicate qid in ledger file")
+    return [validate_ledger_record(record) for record in records]
+
+
+def done_batch_files_for_merge(project_root: Path | str) -> list[Path]:
+    project_root = Path(project_root)
+    ensure_runtime_dirs(project_root)
+    return sorted((project_root / "outputs" / "batches").glob("*.done.md"))
 
 
 def _batch_id_from_name(path: Path) -> str:
@@ -629,6 +758,14 @@ def generate_segmented_non_streaming(
     for index, micro_text in enumerate(micro_batches, start=1):
         check_abort(abort_path)
         micro_id = f"{batch_id}_micro{index:03d}"
+        next_micro_id = f"{batch_id}_micro{index + 1:03d}" if index < len(micro_batches) else ""
+        write_checkpoint(
+            project_root,
+            current_partial_file=str(logical_partial),
+            current_active_partial_file=str(logical_partial),
+            next_question_id=micro_id,
+            status="running",
+        )
         micro_done = default_done_file(project_root, micro_id)
         if micro_done.exists():
             completed_text.append(micro_done.read_text(encoding="utf-8"))
@@ -637,6 +774,7 @@ def generate_segmented_non_streaming(
                 last_completed_batch=micro_id,
                 current_partial_file=str(logical_partial),
                 current_active_partial_file=str(logical_partial),
+                next_question_id=next_micro_id,
                 status="running",
             )
             continue
@@ -670,6 +808,7 @@ def generate_segmented_non_streaming(
             last_completed_batch=micro_id,
             current_partial_file=str(logical_partial),
             current_active_partial_file=str(logical_partial),
+            next_question_id=next_micro_id,
             status="running",
         )
 

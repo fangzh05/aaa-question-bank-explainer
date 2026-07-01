@@ -6,6 +6,26 @@ from pathlib import Path
 import provider_runtime as rt
 
 
+def sample_ledger_record(qid: str = "IM-0001") -> dict:
+    return {
+        "qid": qid,
+        "original_number": "1",
+        "source_file": "bank.md",
+        "source_page": 1,
+        "type": "A1",
+        "stem": "下列哪项正确？",
+        "options": {"A": "甲", "B": "乙"},
+        "provided_answer": "A",
+        "final_answer": None,
+        "evidence_status": "not_started",
+        "explanation_status": "not_started",
+        "qa_flags": [],
+        "duplicate_of": None,
+        "created_at": "2026-07-01T00:00:00+08:00",
+        "updated_at": "2026-07-01T00:00:00+08:00",
+    }
+
+
 def test_no_key_uses_gpt() -> None:
     with tempfile.TemporaryDirectory() as td:
         result = rt.generate_batch_explanation(
@@ -168,6 +188,73 @@ def test_log_rotation_keeps_archived_logs() -> None:
             assert list((root / "logs" / "archive").glob("provider_log.*.md"))
     finally:
         rt.LOG_ROTATE_BYTES = old_limit
+
+
+def test_question_ledger_schema_jsonl() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        path = rt.write_question_ledger(root, [sample_ledger_record()])
+        assert path == root / "outputs" / "ledger" / "question_ledger.jsonl"
+        text = path.read_text(encoding="utf-8")
+        assert text.count("\n") == 1
+        assert "| qid |" not in text
+        loaded = rt.read_question_ledger(root)
+        assert loaded[0]["qid"] == "IM-0001"
+        assert list(loaded[0].keys()) == rt.LEDGER_FIELDS
+
+
+def test_question_ledger_rejects_duplicate_qid() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            rt.write_question_ledger(td, [sample_ledger_record("IM-0001"), sample_ledger_record("IM-0001")])
+        except ValueError as exc:
+            assert "duplicate qid" in str(exc)
+        else:
+            raise AssertionError("duplicate qid was accepted")
+
+
+def test_merge_reads_done_only() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        rt.ensure_runtime_dirs(root)
+        rt.default_done_file(root, "batch001").write_text("done", encoding="utf-8")
+        rt.default_partial_file(root, "batch002").write_text("partial", encoding="utf-8")
+        files = rt.done_batch_files_for_merge(root)
+        assert [file.name for file in files] == ["batch001.done.md"]
+
+
+def test_resume_interrupt_preserves_completed_micro_batch() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        calls = {"count": 0}
+
+        def client(prompt: str) -> str:
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise KeyboardInterrupt("stop")
+            return f"micro-{calls['count']}"
+
+        try:
+            rt.generate_segmented_non_streaming(
+                "1. 第一题\n答案：A\n2. 第二题\n答案：B",
+                root,
+                env={},
+                gpt_client=client,
+                batch_id="batch001",
+                micro_batch_size=1,
+            )
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("interrupt was not raised")
+
+        first_done = rt.default_done_file(root, "batch001_micro001")
+        second_done = rt.default_done_file(root, "batch001_micro002")
+        assert first_done.read_text(encoding="utf-8") == "micro-1"
+        assert not second_done.exists()
+        checkpoint = rt.read_checkpoint(root)
+        assert checkpoint["last_completed_batch"] == "batch001_micro001"
+        assert checkpoint["next_question_id"] == "batch001_micro002"
 
 
 if __name__ == "__main__":
