@@ -18,6 +18,7 @@ def sample_ledger_record(qid: str = "IM-0001") -> dict:
         "provided_answer": "A",
         "final_answer": None,
         "evidence_status": "not_started",
+        "evidence_level": "E",
         "explanation_status": "not_started",
         "qa_flags": [],
         "duplicate_of": None,
@@ -211,6 +212,17 @@ def test_question_ledger_rejects_duplicate_qid() -> None:
             assert "duplicate qid" in str(exc)
         else:
             raise AssertionError("duplicate qid was accepted")
+
+
+def test_question_ledger_rejects_bad_evidence_level() -> None:
+    record = sample_ledger_record()
+    record["evidence_level"] = "Z"
+    try:
+        rt.validate_ledger_record(record)
+    except ValueError as exc:
+        assert "evidence_level" in str(exc)
+    else:
+        raise AssertionError("bad evidence_level was accepted")
 
 
 def test_merge_reads_done_only() -> None:

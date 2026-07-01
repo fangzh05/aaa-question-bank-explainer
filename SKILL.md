@@ -44,6 +44,25 @@ Rules:
 - Still preserve original questions, answers, option analysis, and uncertainty markers.
 - For 21-30 questions, still prefer direct output unless the user asks for PDF, all-file processing, or continuation.
 
+## Rule Priority and Conflict Resolution
+
+When rules conflict, follow this order:
+
+1. Explicit user request, unless it violates source, safety, or reliability rules.
+2. Core Rule, source reliability, uncertainty marking, and no-fake-citation rules.
+3. Deliverable requirement: PDF/Docx/Markdown/file output.
+4. Full-project mode and resume/ledger/merge requirements.
+5. Choice Exam Mode compression rules.
+6. Default Answer Style.
+
+If the user requests both Choice Exam Mode and PDF/reference-heavy output, use Choice Exam Mode for per-question explanation density, but keep PDF structure, ledger, source markers, QA, and final review tables.
+
+## Answer Book vs Review Book Mode
+
+Default mode is `answer_book_mode`: original questions + answers + explanations + indexes.
+
+Use `review_book_mode` only when the user explicitly requests systematic review material, textbook-replacement notes, chapter-based explanation, or deep knowledge reconstruction. In review mode, still keep the original question ledger and per-question answer trace; do not let review notes replace answer verification.
+
 ## Choice Exam Mode
 
 Enter Choice Exam Mode when the user says `考试只考选择题`, `只要选择题解析`, `刷题用`, `考前用`, or equivalent. Also enter it when the input is mostly A1/A2/B1 choice exam items.
@@ -86,6 +105,8 @@ Do not treat ChatGPT/GPT web answers as evidence. The current Codex model may dr
 ## Provider Runtime
 
 When code execution is part of the workflow, use `scripts/provider_runtime.py` as the minimal provider boundary for generating batch explanation text. Do not rewrite the pipeline around it.
+
+If `scripts/provider_runtime.py` does not exist, create the smallest compatible runtime that supports the documented CLI flags, provider selection, segmented fallback, checkpoint update, ledger helpers, and cleanup. If it already exists, patch it minimally and preserve existing public behavior.
 
 Provider choice:
 
@@ -214,6 +235,7 @@ Required fields and types:
   "provided_answer": "string|null",
   "final_answer": "string|null",
   "evidence_status": "not_started|retrieved|missing|conflict|external_needed|verified|manual_review",
+  "evidence_level": "A|B|C|D|E",
   "explanation_status": "not_started|drafted|qa_passed|needs_repair|manual_review",
   "qa_flags": ["string"],
   "duplicate_of": "string|null",
@@ -226,6 +248,7 @@ Rules:
 
 - `options` is an object keyed by option letter for choice questions, for example `{"A":"...","B":"..."}`. For non-choice questions, use `{}`.
 - `provided_answer` records the uploaded/original answer when present; `final_answer` records the checked answer after evidence review.
+- `evidence_level`: A = uploaded textbook exact support; B = uploaded courseware/exam scope support; C = authoritative guideline or official external source; D = general medical knowledge inference; E = conflict, OCR unclear, or insufficient evidence. D/E items must appear in the manual-review list.
 - If a question is duplicated, keep its own row, set `duplicate_of` to the first complete `qid`, and keep `explanation_status` as `manual_review` or `qa_passed` only after the duplicate relationship is checked.
 - `qa_flags` must use short machine-checkable strings such as `ocr_unclear`, `answer_conflict`, `source_missing`, `needs_guideline_check`, `duplicate`, `similar_question`, `mixed_subject`.
 - Resume, merge, QA, and statistics must read `question_ledger.jsonl`; a Markdown overview table is only a rendered report.
@@ -354,6 +377,8 @@ python scripts/provider_runtime.py --batch-size auto --stream --resume --cleanup
 Key principle: `outputs/partial/` is temporary resumable state, `logs/checkpoint.json` is current state, `outputs/batches/` is QA-passed stable output, `outputs/merged/` is merged output, and `outputs/final/` is final delivery. Do not put `partial` files, `checkpoint_history`, or `logs/archive` into prompts.
 
 ## Staged Acceptance Levels
+
+If a `tests/` directory does not exist, create minimal pytest-compatible tests under `tests/`. Do not only document test names. Acceptance levels are valid only when the tests exist and pass.
 
 Level 1 minimal acceptable implementation is accepted only when these checks pass:
 
@@ -559,6 +584,9 @@ Hard checks:
 - Memory sentence count: `【一句话记忆】` count equals the batch question count unless a non-choice format explicitly omits it.
 - Original question count: every question has non-empty `【原题】` content, allowing old formats where the stem starts on the next line.
 - Answer format: final answer must not be a bare letter like `【正确答案】C`; use `C. 选项原文`, or `待核验（原题标答：C）` when the option cannot be restored.
+- Answer consistency: `答案：X. 选项原文`, the final summary sentence, and ledger `final_answer` must match.
+- Reverse-question detection: questions containing `不正确`, `错误`, `不包括`, `除外`, `不是`, or equivalent wording must explicitly state the reverse-question logic and identify the false/excluded option.
+- If ledger `provided_answer` differs from `final_answer`, the explanation must contain `原标答`, `改判理由`, and `需人工核验` unless a reliable source fully resolves the conflict.
 - Template residue count is zero for phrases such as `属于干扰项`, `需核对其适用条件`, `本题其他选项要么`, `不能同时解释题干关键词`, `本题按题干关键线索`, `缺少对应的特异性线索`.
 - Watermark/source-noise residue count is zero for strings such as `版权所有`, `傲视`, `examda`, `考试大`, `资料来源`, and stray section headers like `第三部分`, `填空题`, `多选题`, `单选题`, `名词解释`, `病例分析` unless they are genuine preserved original-question text.
 
@@ -612,6 +640,19 @@ Use the fully labeled structure below only when:
 - the user asks for strict template output;
 - the question is complex enough that paragraphs would hide the reasoning;
 - building a formal PDF where source, index, and review tables must be machine-checkable.
+
+## OCR Normalization Rules
+
+For OCR-derived question banks, normalize before answering:
+
+- If the original question number is missing, generate a stable `qid` and keep `original_number: null`.
+- Restore options into the ledger `options` object keyed by option letter. Do not leave A/B/C/D/E as one unparsed paragraph when options can be separated.
+- If a character, number, unit, option label, or stem fragment cannot be confirmed, write `【OCR不清】` at that exact location rather than guessing.
+- Remove obvious page headers, footers, watermarks, and repeated source-site noise unless they are part of the original question.
+- If option text is broken across lines, merge only when the option label and continuation are clear.
+- If the previous question's answer or explanation appears mixed into the next question, do not silently repair it. Add `qa_flags: ["ocr_unclear", "possible_stem_option_mix"]`.
+- If A/B/C/D/E labels are lost or ambiguous, preserve the text, set `qa_flags: ["ocr_unclear", "option_label_unclear"]`, and mark the affected answer `需人工核验`.
+- Do not "correct" medical terms from OCR by intuition alone; use uploaded textbook/source evidence or mark `【OCR不清】`.
 
 ## Workflow
 
@@ -779,6 +820,8 @@ When producing a full PDF, use this structure:
 7. 易混淆知识点对比。
 8. 考前速记清单。
 9. 人工核对清单：OCR 不清、答案不确定、教材来源不足、疑似重复题。
+
+If PDF generation fails, still deliver the latest verified Markdown and/or Docx from `outputs/final/`, record the PDF error in `logs/pdf_log.md` or `logs/provider_log.md`, and state the fallback artifact path. Do not discard completed Markdown because PDF rendering failed.
 
 ## Figures
 

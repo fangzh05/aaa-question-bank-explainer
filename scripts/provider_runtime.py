@@ -40,6 +40,7 @@ LEDGER_FIELDS = [
     "provided_answer",
     "final_answer",
     "evidence_status",
+    "evidence_level",
     "explanation_status",
     "qa_flags",
     "duplicate_of",
@@ -68,6 +69,7 @@ EVIDENCE_STATUSES = {
     "verified",
     "manual_review",
 }
+EVIDENCE_LEVELS = {"A", "B", "C", "D", "E"}
 EXPLANATION_STATUSES = {
     "not_started",
     "drafted",
@@ -244,6 +246,8 @@ def validate_ledger_record(record: dict) -> dict:
         raise ValueError("ledger final_answer must be string or null")
     if record["evidence_status"] not in EVIDENCE_STATUSES:
         raise ValueError(f"ledger evidence_status must be one of: {', '.join(sorted(EVIDENCE_STATUSES))}")
+    if record["evidence_level"] not in EVIDENCE_LEVELS:
+        raise ValueError("ledger evidence_level must be one of: A, B, C, D, E")
     if record["explanation_status"] not in EXPLANATION_STATUSES:
         raise ValueError(
             f"ledger explanation_status must be one of: {', '.join(sorted(EXPLANATION_STATUSES))}"
