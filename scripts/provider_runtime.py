@@ -29,6 +29,40 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_CONTEXT_CHARS = 5000
 THINKING_EFFORT = "high"
 LOG_ROTATE_BYTES = 5 * 1024 * 1024
+PROGRESS_FIELDS = [
+    "status",
+    "stage",
+    "current_batch",
+    "current_qid",
+    "completed",
+    "total",
+    "failed_reason",
+    "next_action",
+    "last_message",
+    "updated_at",
+]
+EXTRACTION_ISSUE_FIELDS = [
+    "qid",
+    "issue_type",
+    "severity",
+    "source_file",
+    "source_page",
+    "original_number",
+    "message",
+    "repair_status",
+    "repair_note",
+    "created_at",
+]
+VERIFIED_BATCH_FIELDS = [
+    "batch_id",
+    "range_start",
+    "range_end",
+    "question_count",
+    "batch_file",
+    "qa_report",
+    "status",
+    "verified_at",
+]
 LEDGER_FIELDS = [
     "qid",
     "original_number",
@@ -110,6 +144,8 @@ def ensure_runtime_dirs(project_root: Path) -> None:
         "logs/archive",
         "outputs",
         "outputs/ledger",
+        "outputs/manifest",
+        "outputs/qa",
         "outputs/partial",
         "outputs/batches",
         "outputs/merged",
@@ -120,6 +156,13 @@ def ensure_runtime_dirs(project_root: Path) -> None:
         "outputs/archive/batches_replaced",
     ]:
         (project_root / rel).mkdir(parents=True, exist_ok=True)
+
+
+def _atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    tmp.write_text(text, encoding=encoding)
+    tmp.replace(path)
 
 
 def rotate_log(log_path: Path, max_archived_logs: int = 10) -> None:
@@ -164,14 +207,19 @@ def write_checkpoint(project_root: Path, **updates: str) -> None:
         "status": "running",
     }
     if path.exists():
-        data.update(json.loads(path.read_text(encoding="utf-8")))
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+            if raw:
+                data.update(json.loads(raw))
+        except json.JSONDecodeError as exc:
+            _append_log(project_root, "provider_log.md", f"checkpoint ignored because JSON is corrupt: {exc}")
     data.update(updates)
     if updates.get("current_partial_file") and not updates.get("current_active_partial_file"):
         data["current_active_partial_file"] = updates["current_partial_file"]
     if updates.get("current_active_partial_file") and not updates.get("current_partial_file"):
         data["current_partial_file"] = updates["current_active_partial_file"]
     data["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     append_checkpoint_history(project_root, data)
 
 
@@ -185,7 +233,61 @@ def read_checkpoint(project_root: Path) -> dict:
     path = _checkpoint_path(project_root)
     if not path.exists():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+
+
+def write_progress_state(project_root: Path | str, **updates) -> dict:
+    project_root = Path(project_root)
+    ensure_runtime_dirs(project_root)
+    path = project_root / "logs" / "progress.json"
+    data = {
+        "status": "running",
+        "stage": "",
+        "current_batch": "",
+        "current_qid": "",
+        "completed": 0,
+        "total": 0,
+        "failed_reason": "",
+        "next_action": "",
+        "last_message": "",
+        "updated_at": "",
+    }
+    if path.exists():
+        raw = path.read_text(encoding="utf-8").strip()
+        if raw:
+            try:
+                data.update(json.loads(raw))
+            except json.JSONDecodeError:
+                data["failed_reason"] = "previous progress.json was corrupt and was ignored"
+    for key, value in updates.items():
+        if key in data:
+            data[key] = value
+    data["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    _atomic_write_text(path, json.dumps({field: data[field] for field in PROGRESS_FIELDS}, ensure_ascii=False, indent=2))
+    md = "\n".join(
+        [
+            "# Progress",
+            "",
+            f"- status: {data['status']}",
+            f"- stage: {data['stage']}",
+            f"- current_batch: {data['current_batch']}",
+            f"- current_qid: {data['current_qid']}",
+            f"- completed: {data['completed']}/{data['total']}",
+            f"- failed_reason: {data['failed_reason']}",
+            f"- next_action: {data['next_action']}",
+            f"- last_message: {data['last_message']}",
+            f"- updated_at: {data['updated_at']}",
+            "",
+        ]
+    )
+    _atomic_write_text(project_root / "logs" / "progress.md", md)
+    return data
 
 
 def load_config(project_root: Path) -> dict:
@@ -217,6 +319,21 @@ def default_done_file(project_root: Path, batch_id: str) -> Path:
 def question_ledger_file(project_root: Path) -> Path:
     ensure_runtime_dirs(project_root)
     return project_root / "outputs" / "ledger" / "question_ledger.jsonl"
+
+
+def question_ledger_history_file(project_root: Path) -> Path:
+    ensure_runtime_dirs(project_root)
+    return project_root / "outputs" / "ledger" / "question_ledger_history.jsonl"
+
+
+def extraction_issues_file(project_root: Path) -> Path:
+    ensure_runtime_dirs(project_root)
+    return project_root / "outputs" / "qa" / "extraction_issues.jsonl"
+
+
+def verified_manifest_file(project_root: Path) -> Path:
+    ensure_runtime_dirs(project_root)
+    return project_root / "outputs" / "manifest" / "verified_batches.jsonl"
 
 
 def validate_ledger_record(record: dict) -> dict:
@@ -272,12 +389,11 @@ def write_question_ledger(project_root: Path | str, records: list[dict]) -> Path
         seen.add(clean["qid"])
         clean_records.append(clean)
     path = question_ledger_file(project_root)
-    tmp = path.with_suffix(".jsonl.tmp")
-    tmp.write_text(
+    _atomic_write_text(
+        path,
         "".join(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n" for record in clean_records),
         encoding="utf-8",
     )
-    tmp.replace(path)
     return path
 
 
@@ -290,6 +406,230 @@ def read_question_ledger(project_root: Path | str) -> list[dict]:
     if len(qids) != len(set(qids)):
         raise ValueError("duplicate qid in ledger file")
     return [validate_ledger_record(record) for record in records]
+
+
+def detect_extraction_issues(records: list[dict]) -> list[dict]:
+    issues: list[dict] = []
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    noise = re.compile(r"版权所有|examda|考试大|学习目标|内容精要|资料来源|<!--\s*page\s*-->|第三部分")
+    unclear = re.compile(r"【OCR不清】|�|□|\?\?")
+    marker_inside_stem = re.compile(r"\n\s*\d{1,5}[\.、\)]\s+")
+
+    def add(record: dict, issue_type: str, severity: str, message: str) -> None:
+        issues.append(
+            {
+                "qid": record.get("qid", ""),
+                "issue_type": issue_type,
+                "severity": severity,
+                "source_file": record.get("source_file"),
+                "source_page": record.get("source_page"),
+                "original_number": record.get("original_number"),
+                "message": message,
+                "repair_status": "not_started",
+                "repair_note": "",
+                "created_at": now,
+            }
+        )
+
+    for raw in records:
+        record = validate_ledger_record(raw)
+        stem = record["stem"]
+        options = record["options"]
+        combined = stem + "\n" + "\n".join(str(v) for v in options.values())
+        if record["type"] in {"A1", "A2", "A3/A4", "B1"}:
+            if not options:
+                add(record, "missing_options", "error", "choice question has no parsed options")
+            elif record["type"] == "B1" and len(options) < 5:
+                add(record, "b_type_shared_options_missing", "error", "B1 question should carry shared A-E options")
+            elif set(options) - set("ABCDE"):
+                add(record, "option_label_abnormal", "error", "option labels are outside A-E")
+            elif len(options) not in {4, 5}:
+                add(record, "option_count_abnormal", "warn", "choice question option count is not 4 or 5")
+        answer = record.get("final_answer") or record.get("provided_answer") or ""
+        answer_letter = re.match(r"\s*([A-E])", answer)
+        if answer_letter and options and answer_letter.group(1) not in options:
+            add(record, "answer_option_mismatch", "error", "answer letter does not exist in parsed options")
+        if len(stem.strip()) < 6:
+            add(record, "stem_too_short", "warn", "stem is suspiciously short")
+        if len(stem) > 800:
+            add(record, "stem_too_long", "warn", "stem is suspiciously long")
+        if unclear.search(combined):
+            add(record, "ocr_unclear", "manual_review", "OCR unclear marker or replacement glyph found")
+        if noise.search(combined):
+            add(record, "source_noise_mixed_in", "warn", "page header, learning objective, or source noise may be mixed in")
+        if marker_inside_stem.search(stem):
+            add(record, "possible_stem_option_mix", "error", "stem contains another question marker")
+    return issues
+
+
+def validate_extraction_issue(issue: dict) -> dict:
+    missing = [field for field in EXTRACTION_ISSUE_FIELDS if field not in issue]
+    if missing:
+        raise ValueError(f"extraction issue missing fields: {', '.join(missing)}")
+    if not isinstance(issue["qid"], str) or not issue["qid"]:
+        raise ValueError("extraction issue qid must be a non-empty string")
+    if issue["severity"] not in {"warn", "error", "manual_review"}:
+        raise ValueError("extraction issue severity must be warn, error, or manual_review")
+    return {field: issue[field] for field in EXTRACTION_ISSUE_FIELDS}
+
+
+def write_extraction_issues(project_root: Path | str, issues: list[dict]) -> Path:
+    project_root = Path(project_root)
+    path = extraction_issues_file(project_root)
+    clean = [validate_extraction_issue(issue) for issue in issues]
+    _atomic_write_text(
+        path,
+        "".join(json.dumps(issue, ensure_ascii=False, separators=(",", ":")) + "\n" for issue in clean),
+        encoding="utf-8",
+    )
+    return path
+
+
+def append_question_ledger_history(
+    project_root: Path | str,
+    qid: str,
+    before: dict | None,
+    after: dict | None,
+    reason: str,
+    source_lookup: str = "",
+) -> Path:
+    project_root = Path(project_root)
+    path = question_ledger_history_file(project_root)
+    record = {
+        "qid": qid,
+        "reason": reason,
+        "source_lookup": source_lookup,
+        "before": before,
+        "after": after,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    path.open("a", encoding="utf-8").write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return path
+
+
+def validate_verified_batch_record(record: dict) -> dict:
+    missing = [field for field in VERIFIED_BATCH_FIELDS if field not in record]
+    if missing:
+        raise ValueError(f"verified manifest record missing fields: {', '.join(missing)}")
+    if record["status"] != "qa_passed":
+        raise ValueError("verified manifest status must be qa_passed")
+    if not isinstance(record["batch_id"], str) or not record["batch_id"]:
+        raise ValueError("verified manifest batch_id must be a non-empty string")
+    if not isinstance(record["question_count"], int) or record["question_count"] < 0:
+        raise ValueError("verified manifest question_count must be a non-negative integer")
+    if not isinstance(record["batch_file"], str) or not record["batch_file"]:
+        raise ValueError("verified manifest batch_file must be a non-empty string")
+    return {field: record[field] for field in VERIFIED_BATCH_FIELDS}
+
+
+def write_verified_manifest(project_root: Path | str, records: list[dict]) -> Path:
+    project_root = Path(project_root)
+    seen: set[str] = set()
+    clean_records: list[dict] = []
+    for record in records:
+        clean = validate_verified_batch_record(record)
+        if clean["batch_id"] in seen:
+            raise ValueError(f"duplicate batch_id in verified manifest: {clean['batch_id']}")
+        seen.add(clean["batch_id"])
+        clean_records.append(clean)
+    path = verified_manifest_file(project_root)
+    _atomic_write_text(
+        path,
+        "".join(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n" for record in clean_records),
+        encoding="utf-8",
+    )
+    return path
+
+
+def read_verified_manifest(project_root: Path | str) -> list[dict]:
+    path = verified_manifest_file(Path(project_root))
+    if not path.exists():
+        return []
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [validate_verified_batch_record(record) for record in records]
+
+
+def verified_batch_files_for_merge(project_root: Path | str) -> list[Path]:
+    project_root = Path(project_root)
+    records = read_verified_manifest(project_root)
+    if not records:
+        raise ValueError("verified manifest is required for merge")
+    files: list[Path] = []
+    for record in records:
+        path = Path(record["batch_file"])
+        if not path.is_absolute():
+            path = project_root / path
+        if path.suffix != ".md" or not path.name.endswith(".done.md"):
+            raise ValueError(f"verified batch file must be a .done.md file: {path}")
+        if not path.exists():
+            raise FileNotFoundError(path)
+        files.append(path)
+    return files
+
+
+def merge_verified_batches(project_root: Path | str, output_file: Path | str | None = None) -> Path:
+    project_root = Path(project_root)
+    ensure_runtime_dirs(project_root)
+    files = verified_batch_files_for_merge(project_root)
+    text = "\n\n".join(path.read_text(encoding="utf-8").rstrip() for path in files) + "\n"
+    output = Path(output_file) if output_file else project_root / "outputs" / "merged" / "verified_merged.md"
+    if not output.is_absolute():
+        output = project_root / output
+    _atomic_write_text(output, text, encoding="utf-8")
+    return output
+
+
+def run_final_qa(project_root: Path | str, final_text: str, expected_qids: list[str] | None = None) -> dict:
+    project_root = Path(project_root)
+    ensure_runtime_dirs(project_root)
+    headings = re.findall(r"^##\s+(.+?)\s*$", final_text, flags=re.M)
+    heading_ids = [h.split()[0].strip("【】") for h in headings]
+    issues: list[dict] = []
+
+    def add(issue_type: str, message: str, severity: str = "error") -> None:
+        issues.append({"issue_type": issue_type, "severity": severity, "message": message})
+
+    duplicates = sorted({qid for qid in heading_ids if heading_ids.count(qid) > 1})
+    if duplicates:
+        add("duplicate_question_heading", "duplicated headings: " + ", ".join(duplicates))
+    memory_count = final_text.count("【一句话记忆】")
+    answer_count = len(re.findall(r"答案[:：]", final_text))
+    if headings and memory_count and memory_count != len(headings):
+        add("memory_count_mismatch", f"headings={len(headings)} memory_sentences={memory_count}")
+    if headings and answer_count < len(headings):
+        add("answer_count_too_low", f"headings={len(headings)} answers={answer_count}")
+    for pattern in [
+        "属于干扰项",
+        "需核对其适用条件",
+        "本题其他选项要么",
+        "不能同时解释题干关键词",
+        "缺少对应的特异性线索",
+        "examda",
+        "考试大",
+        "版权所有",
+    ]:
+        if pattern in final_text:
+            add("template_or_source_residue", f"found residue: {pattern}")
+    if re.search(r"(?m)^---\s*\n\s*---\s*$", final_text):
+        add("repeated_separator", "repeated horizontal separators found")
+    for qid in expected_qids or []:
+        if qid not in final_text:
+            add("missing_expected_qid", f"missing expected qid: {qid}")
+
+    report = {
+        "status": "pass" if not issues else "fail",
+        "question_headings": len(headings),
+        "answer_markers": answer_count,
+        "memory_sentences": memory_count,
+        "issues": issues,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    _atomic_write_text(
+        project_root / "outputs" / "qa" / "final_qa.json",
+        json.dumps(report, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return report
 
 
 def done_batch_files_for_merge(project_root: Path | str) -> list[Path]:
@@ -622,7 +962,16 @@ def emit_progress(
         f"range={question_range} progress={completed}/{total} file={output_file}"
     )
     print(line, flush=True)
-    _append_log(project_root, "progress.md", line)
+    write_progress_state(
+        project_root,
+        status=status,
+        stage="generate_explanations",
+        current_batch=question_range,
+        completed=completed,
+        total=total,
+        next_action="continue" if status not in {"done", "failed", "interrupted"} else "",
+        last_message=line,
+    )
     return line
 
 
@@ -867,7 +1216,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-root", default=".")
     parser.add_argument("--input")
     parser.add_argument("--batch-id", default="batch")
-    parser.add_argument("--stream", dest="stream", action="store_true", default=True)
+    parser.add_argument("--stream", dest="stream", action="store_true", default=False)
     parser.add_argument("--no-stream", dest="stream", action="store_false")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--batch-size", default="auto")

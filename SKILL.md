@@ -32,6 +32,34 @@ On every invocation:
 
 4. If the corpus is small, still use the answer-card style and source-checking rules, but the batch/merge machinery may be skipped.
 
+## Full Project State Machine
+
+大型题库不是一次长请求，而是可恢复状态机。默认顺序：
+
+```text
+extract_questions
+qa_extraction
+repair_from_source
+generate_explanations
+normalize_batches
+merge_verified
+qa_final
+resume_status
+```
+
+Rules:
+
+- `extract_questions`: build or update `outputs/ledger/question_ledger.jsonl` from the question source. Do not generate explanations before the ledger exists.
+- `qa_extraction`: run structural checks on the ledger and write `outputs/qa/extraction_issues.jsonl`.
+- `repair_from_source`: for extraction issues, locate the original source by `source_page`, chapter, original question number, and keywords; update the ledger only after recording the previous and repaired rows in `outputs/ledger/question_ledger_history.jsonl`.
+- `generate_explanations`: use small recoverable batches or micro-batches. Streaming may make progress visible, but it is not the reliability mechanism.
+- `normalize_batches`: turn only QA-passed batch output into `outputs/batches/{batch_id}.done.md`; keep partial, micro, failed, and stale files out of final merge.
+- `merge_verified`: merge only batches listed in `outputs/manifest/verified_batches.jsonl`; never scan every old `.done.md` to guess the final book.
+- `qa_final`: run deterministic final QA before delivery, including question continuity, duplicate headings, answer and memory-line counts, template residue, source-noise residue, and missing expected IDs.
+- `resume_status`: maintain `logs/progress.json`, `logs/progress.md`, and `logs/checkpoint.json` so the next run knows the current stage, current range, completed count, failed reason, and next action.
+
+Every stage must be idempotent: rerunning it should continue or repair the unfinished range, not reshuffle completed work.
+
 ## Lightweight Direct Mode
 
 Use this mode when the recognized question count is 20 or fewer, unless the user explicitly requests PDF, file output, full ledger, batch processing, or future continuation.
@@ -122,7 +150,10 @@ When the user asks for `实时展示`, `实时输出`, `打开`, `边跑边看`,
 - Do not run long generation silently, but prefer PowerShell/terminal progress and file logs over repeated Codex chat messages.
 - Before each batch or micro-batch, print one terse PowerShell/console line with provider, model, batch/range, completed/total count, and output file being updated.
 - Keep Codex chat updates sparse: announce start, meaningful milestones, blockers, and final paths. Do not stream every question or every progress line into chat.
-- Prefer streaming provider output when implemented and verified. If streaming is unavailable, use segmented fallback and show progress after every completed micro-batch.
+- Do not rely on Codex chat to automatically tail files. If the user wants to watch the run, give a real command such as `Get-Content -Wait logs\progress.md` or `Get-Content -Wait logs\provider_log.md`.
+- Maintain stable status files: `logs/progress.json` for machine-readable state and `logs/progress.md` for human-readable status. They must show stage, current batch, current question when known, completed/total, failed reason, and next action.
+- Streaming provider text is only a visibility feature. The reliable main path for large projects is recoverable micro-batch generation with checkpoint, ledger, QA, and manifest updates after each completed unit.
+- Prefer segmented fallback for long jobs and show progress after every completed micro-batch. Use `--stream` only when chunk output is verified and does not weaken recoverability.
 - Flush partial Markdown/JSONL/log output to disk after each completed micro-batch. Never wait until the full book is finished to create the first readable artifact.
 - Maintain a visible progress log such as `logs/provider_log.md` or `logs/progress.md` with timestamps, provider name, model, question range, status, and saved file path.
 - If the user wants to monitor progress, point them to the terminal/log file instead of pasting long progress into the conversation.
@@ -179,20 +210,17 @@ Web search gate:
 
 Runtime should use capability detection instead of assuming full streaming support.
 
-Preferred path:
+Reliable path:
 
-- If `scripts/provider_runtime.py` already supports OpenAI-compatible streaming or can add streaming with minimal change, use `stream=true`, print chunks in real time, and flush partial output.
-- Streaming is the default runtime path once the bundled tests prove stream chunks are printed and flushed. Use segmented fallback only when the user passes `--no-stream`, streaming is unavailable, or a provider/tool failure makes streaming unsafe.
+- For large projects, default to segmented non-streaming generation: split logical batches into micro-batches, save each completed micro-batch, update checkpoint/progress, then continue.
+- This path is the source of recoverability. If a request stalls, the next run resumes from the first unfinished micro-batch or question instead of restarting verified work.
+- Streaming may be enabled with `--stream` for visible chunks, but only when streaming has passed tests and the partial file, checkpoint, progress file, and abort handling still work.
 
-Fallback path:
+Streaming visibility path:
 
-- If streaming requires a major rewrite, do not implement full streaming in this pass.
-- Use segmented non-streaming generation instead.
-- Split one logical batch into micro-batches, default 10 questions per micro-batch.
-- After each micro-batch completes, immediately save its output.
-- Update checkpoint after each micro-batch.
-- Resume from the first unfinished micro-batch.
-- This fallback is acceptable and should be treated as a valid minimal implementation.
+- If streaming requires a major rewrite or has not been verified, do not use it for production generation.
+- If streaming is used, it must print chunks in real time, flush partial output, respect `logs/abort.flag`, and never mark a batch complete until deterministic QA passes.
+- If streaming stalls, falls behind, or hides errors, switch to segmented non-streaming and log the reason.
 
 Do not claim full streaming support unless it is actually implemented and tested.
 
@@ -201,13 +229,14 @@ Do not claim full streaming support unless it is actually implemented and tested
 When using `scripts/provider_runtime.py` to generate batch explanation text:
 
 - Support `--resume`, `--batch-size auto`, `--micro-batch-size 10`, `--exam-mode`, and `--abort-file logs/abort.flag`.
-- Default to `--stream` so PowerShell can show generated answer text as it arrives.
-- Support `--no-stream` as the explicit segmented fallback path for safer micro-batch writing.
-- In segmented fallback, write each completed micro-batch to disk before starting the next micro-batch.
+- Default to segmented recoverable generation. `--stream` is explicit and only for visible chunk output.
+- Keep `--no-stream` as an explicit spelling of the default recoverable path.
+- In segmented mode, write each completed micro-batch to disk before starting the next micro-batch.
 - Never delete partial files after failure, timeout, or interruption.
 - Save QA-passed batches to `outputs/batches/{batch_id}.done.md`.
-- Create missing runtime directories: `logs/`, `outputs/`, `outputs/partial/`, `outputs/batches/`, `outputs/merged/`, `outputs/final/`.
-- Maintain `logs/checkpoint.json` with at least `mode`, `last_completed_batch`, `last_completed_question_id`, `current_active_partial_file`, `next_question_id`, `updated_at`, and `status`.
+- Create missing runtime directories: `logs/`, `outputs/`, `outputs/ledger/`, `outputs/qa/`, `outputs/manifest/`, `outputs/partial/`, `outputs/batches/`, `outputs/merged/`, `outputs/final/`.
+- Maintain `logs/checkpoint.json` with at least `mode`, `last_completed_batch`, `last_completed_question_id`, `current_active_partial_file`, `next_question_id`, `updated_at`, and `status`. Write it atomically so a concurrent or interrupted run does not leave an empty JSON file.
+- Maintain `logs/progress.json` and `logs/progress.md` with stage, current batch, current question when known, completed/total, failed reason, and next action.
 - `updated_at` belongs only in checkpoint/log files; never insert it into the prompt fixed prefix.
 - If thinking mode and streaming conflict for a provider, use segmented non-streaming fallback and log the reason.
 
@@ -227,13 +256,16 @@ On abort:
 
 ## Resume Control
 
-At startup, inspect the question ledger, `outputs/batches/`, `outputs/partial/`, and the latest verified merge file.
+At startup, inspect the question ledger, `outputs/manifest/verified_batches.jsonl`, `outputs/partial/`, `logs/checkpoint.json`, and the latest verified merge file.
 
 - Skip `.done.md` batches that passed QA.
 - If `.partial.md` exists, scan for the last complete question ID and continue from the next unfinished item.
 - If a partial file is broken, preserve it and regenerate only the unfinished remainder.
 - Do not rewrite QA-passed old batches.
-- Merge only from the latest verified merge file; do not rebuild from raw old batches and reintroduce repaired errors.
+- If the user changes batch size, apply the new size only to the unfinished range. Do not repartition, rename, regenerate, or drop already verified batches.
+- Mixed batch history is valid: a project may contain early 20-question batches and later 100-question batches.
+- Interpret `100题一批` during a resumed project as `from the current next pending question, continue in 100-question batches`, not as permission to restart the previous range.
+- Merge only from the verified manifest or the latest verified merge file; do not rebuild from raw old batches and reintroduce repaired errors.
 
 ## Question Ledger JSONL Schema
 
@@ -279,6 +311,39 @@ Rules:
 - `qa_flags` must use short machine-checkable strings such as `ocr_unclear`, `answer_conflict`, `source_missing`, `needs_guideline_check`, `duplicate`, `similar_question`, `mixed_subject`.
 - Resume, merge, QA, and statistics must read `question_ledger.jsonl`; a Markdown overview table is only a rendered report.
 
+## Extraction QA and Source Repair
+
+Do not wait until explanation QA to discover that the question bank itself is broken. Full-project mode must run this loop before generation:
+
+```text
+extract_questions -> qa_extraction -> repair_from_source -> update_ledger -> generate_explanations
+```
+
+Extraction QA checks:
+
+- Choice options are structurally complete and keyed by option letter. For standard medical A/B/C/D/E questions, missing option letters are issues.
+- The provided or final answer letter maps to an existing option.
+- B1/B-type questions carry the shared option set into every subquestion.
+- The stem does not contain the next question, the previous answer, a page header, learning objective, content summary, watermark, or source-site noise.
+- The stem is not suspiciously short, suspiciously long, or dominated by OCR artifacts.
+- OCR-unclear characters, replacement glyphs, unreadable units, and broken option labels are preserved as uncertainty markers instead of guessed.
+- Original chapter, original question number, `source_file`, and `source_page` are retained whenever available so repairs can go back to the source.
+
+Write extraction issues to:
+
+```text
+outputs/qa/extraction_issues.jsonl
+```
+
+Each issue should include `qid`, `issue_type`, `severity`, `source_file`, `source_page`, `original_number`, `message`, `repair_status`, `repair_note`, and `created_at`.
+
+Repair rules:
+
+- For PDF sources, locate the issue using `source_page`, nearby page range, bookmark/chapter, original question number, and keywords from the stem/options.
+- For DOCX/Markdown/TXT sources, locate by chapter heading, original question number, and unique keywords.
+- If the source can repair the row, update `question_ledger.jsonl` and append the before/after repair record to `outputs/ledger/question_ledger_history.jsonl`.
+- If the source cannot resolve the issue, keep the row, set appropriate `qa_flags`, and mark answer/evidence/explanation status for manual review. Do not hide the uncertainty by producing a confident explanation.
+
 ## Resume File Lifecycle and Cleanup
 
 断点续跑文件必须有明确生命周期，不能无限累积。
@@ -307,6 +372,35 @@ Rules:
 - 如果重跑同一 batch，旧 `.done.md` 必须先移动到 `outputs/archive/batches_replaced/`，不能直接覆盖。
 - 合并文件只能读取 `.done.md`，不能读取 `.partial.md`。
 
+### Verified Manifest
+
+Final merge is driven by a manifest, not directory scanning.
+
+- Fixed path: `outputs/manifest/verified_batches.jsonl`.
+- Add one row only after batch QA passes.
+- Minimum fields:
+
+```json
+{
+  "batch_id": "批次023_IM-1901-2000",
+  "range_start": "IM-1901",
+  "range_end": "IM-2000",
+  "question_count": 100,
+  "batch_file": "outputs/batches/批次023_IM-1901-2000.done.md",
+  "qa_report": "outputs/qa/批次023_IM-1901-2000.json",
+  "status": "qa_passed",
+  "verified_at": "ISO-8601 string"
+}
+```
+
+Rules:
+
+- `merge_verified` reads only manifest rows with `status: qa_passed`.
+- Listed `batch_file` must be a `.done.md` file and must exist.
+- Do not include `.partial.md`, micro-batch fragments, old replaced batches, failed batches, or unverified `.done.md` files.
+- The manifest order is the merge order. Do not infer order from filenames when the manifest exists.
+- Final delivery is based on verified range, not on whatever files happen to be present under `outputs/batches/`.
+
 ### Checkpoint Files
 
 Checkpoint 使用单文件覆盖更新，不要创建多个 checkpoint 文件。
@@ -334,7 +428,8 @@ Checkpoint 使用单文件覆盖更新，不要创建多个 checkpoint 文件。
 
 `logs/` 可以增长，但必须可控。
 
-- 建议日志：`logs/provider_log.md`、`logs/retrieval_log.md`、`logs/web_reference_log.md`、`logs/qa_log.md`、`logs/checkpoint.json`、`logs/checkpoint_history.jsonl`。
+- 建议日志：`logs/progress.json`、`logs/progress.md`、`logs/provider_log.md`、`logs/retrieval_log.md`、`logs/web_reference_log.md`、`logs/qa_log.md`、`logs/checkpoint.json`、`logs/checkpoint_history.jsonl`。
+- `logs/progress.json` and `logs/progress.md` are current status files, not append-only history. They may be overwritten atomically on each state update.
 - 日志只写运行信息，不要写入 prompt fixed prefix。
 - 单个 `.md` 日志超过 5MB 时自动轮转，例如 `logs/provider_log.md` -> `logs/archive/provider_log.001.md`。
 - `logs/archive/` 默认保留最近 10 个轮转文件。
@@ -382,25 +477,31 @@ Checkpoint 使用单文件覆盖更新，不要创建多个 checkpoint 文件。
 
 默认运行时自动 cleanup，不需要用户手动清理。
 
-Default command, with streaming enabled automatically:
+Default command, using recoverable segmented generation:
 
 ```powershell
-python scripts/provider_runtime.py --batch-size auto --resume --cleanup
+python scripts/provider_runtime.py --batch-size auto --micro-batch-size 10 --resume --cleanup
 ```
 
-Segmented fallback command when streaming is unstable or the user wants safer micro-batches:
+Equivalent explicit non-streaming command:
 
 ```powershell
 python scripts/provider_runtime.py --batch-size auto --micro-batch-size 10 --no-stream --resume --cleanup
 ```
 
-Equivalent explicit streaming command:
+Optional visible chunk command when streaming is verified:
 
 ```powershell
 python scripts/provider_runtime.py --batch-size auto --stream --resume --cleanup
 ```
 
-Key principle: `outputs/partial/` is temporary resumable state, `logs/checkpoint.json` is current state, `outputs/batches/` is QA-passed stable output, `outputs/merged/` is merged output, and `outputs/final/` is final delivery. Do not put `partial` files, `checkpoint_history`, or `logs/archive` into prompts.
+Final QA command:
+
+```powershell
+python scripts/qa_final.py --project-root . --input outputs/merged/verified_merged.md
+```
+
+Key principle: `outputs/partial/` is temporary resumable state, `logs/checkpoint.json` and `logs/progress.json` are current state, `outputs/qa/` is machine QA evidence, `outputs/manifest/verified_batches.jsonl` is the merge whitelist, `outputs/batches/` is QA-passed stable output, `outputs/merged/` is merged output, and `outputs/final/` is final delivery. Do not put `partial` files, `checkpoint_history`, `logs/archive`, or unverified old batches into prompts.
 
 ## Staged Acceptance Levels
 
@@ -411,7 +512,8 @@ Level 1 minimal acceptable implementation is accepted only when these checks pas
 - `quick_validate.py` passes for the skill directory.
 - `test_auto_batch_size` passes, proving Adaptive Batch Sizing is executable logic or explicitly documented.
 - `test_fixed_prefix_and_dynamic_payload` passes, proving Prompt Cache Maximization keeps fixed prefix separate from dynamic batch payload.
-- `Lightweight Direct Mode`, `Provider Capability Fallback`, and `Question Ledger JSONL Schema` exist in `SKILL.md`.
+- `Lightweight Direct Mode`, `Full Project State Machine`, `Provider Capability Fallback`, `Question Ledger JSONL Schema`, and `Extraction QA and Source Repair` exist in `SKILL.md`.
+- `test_cli_defaults_to_segmented_and_can_enable_stream` passes, proving long jobs default to recoverable segmented generation and `--stream` is explicit.
 - `test_resume_interrupt_preserves_completed_micro_batch` passes, proving an interrupted segmented non-streaming run does not delete or overwrite the completed micro-batch and leaves `checkpoint.next_question_id` pointing at the first unfinished micro-batch.
 - A Ctrl+C or `KeyboardInterrupt` test must show completed micro-batch `.done.md` files remain on disk.
 
@@ -424,6 +526,10 @@ Level 2 improved implementation is accepted only when Level 1 passes plus:
 - `test_question_ledger_schema_jsonl` passes, proving `outputs/ledger/question_ledger.jsonl` is JSONL with the fixed field order and not a Markdown table.
 - `test_question_ledger_rejects_duplicate_qid` passes, proving the canonical ledger cannot contain duplicate current `qid` rows.
 - `test_merge_reads_done_only` passes, proving merge inputs come only from `outputs/batches/*.done.md`, never from `.partial.md`.
+- `test_checkpoint_and_progress_are_stable_json` passes, proving checkpoint/progress state survives empty JSON and writes stable `progress.json` / `progress.md`.
+- `test_extraction_qa_writes_issues_and_history` passes, proving extraction QA issues and ledger repair history are recorded before generation.
+- `test_verified_manifest_merge_ignores_unlisted_done_and_partial` and `test_verified_manifest_required_for_merge` pass, proving final merge uses the verified manifest instead of scanning old `.done.md`.
+- `test_run_final_qa_report_catches_residue_and_missing_qid` passes, proving `qa_final` catches duplicate headings, template residue, and missing expected IDs.
 - `test_log_rotation_keeps_archived_logs` passes, proving archived logs are bounded.
 
 Level 3 full implementation is accepted only when Level 1 and Level 2 pass plus all streaming-specific tests exist and pass:
@@ -587,9 +693,12 @@ Enter this mode automatically for large question-bank projects. Also enter it wh
 
 2. Use batch files and verified merge files.
    - Use Adaptive Batch Sizing; 100-question batches are only for clean Choice Exam Mode.
+   - A batch-size change affects only the pending range after the current verified manifest. Do not reorder or regenerate QA-passed batches.
+   - Merge scripts must not filter by the current batch size. A valid final project may mix 20-question, 40-question, and 100-question verified batches.
    - Save each batch as a separate file such as `批次023_IM-1901-2000.md`.
-   - After batch QA passes, append it to the previous verified merge file, such as `合并_IM-0001-1900.md` -> `合并_IM-0001-2000.md`.
-   - Always merge from the latest verified merge file, not by rebuilding from old raw batches, so corrected old errors do not return.
+   - After batch QA passes, save it as `.done.md`, add it to `outputs/manifest/verified_batches.jsonl`, and append it to the previous verified merge file, such as `合并_IM-0001-1900.md` -> `合并_IM-0001-2000.md`.
+   - Always merge from the manifest/latest verified merge file, not by rebuilding from raw old batches, so corrected old errors do not return.
+   - Never let old partial files, micro fragments, replaced batches, or unlisted `.done.md` files enter the final merge.
    - Final full output should be named clearly, such as `全量_IM-0001-2153.md`.
 
 3. Continue automatically after a clean batch.
@@ -629,6 +738,7 @@ Merged-file checks:
 - Template residue and watermark/source-noise residue are zero.
 - First question, current batch first question, and current batch final question can all be found.
 - Final full output reports total recognized questions, completed questions, duplicate/similar questions, `待核验` questions, and any unreadable/OCR-blocked questions.
+- Before final delivery, run `scripts/qa_final.py` or the equivalent deterministic QA helper and save `outputs/qa/final_qa.json`.
 
 Core rule for continuous work: better to leave a question as `待核验` or `未处理` than to package an unreliable answer as certain.
 
@@ -693,26 +803,32 @@ For OCR-derived question banks, normalize before answering:
    - Write the canonical ledger to `outputs/ledger/question_ledger.jsonl` with the exact JSONL schema above.
    - Detect repeated or near-repeated questions. Keep the first complete version and mark later ones as `重复题` or `相似题`.
 
-3. Retrieve textbook evidence per question.
+3. QA and repair the extracted questions.
+   - Run extraction QA and write `outputs/qa/extraction_issues.jsonl`.
+   - Try source repair before generating explanations.
+   - Record ledger before/after repair rows in `outputs/ledger/question_ledger_history.jsonl`.
+   - Leave unresolved extraction issues as explicit `qa_flags` and manual-review statuses.
+
+4. Retrieve textbook evidence per question.
    - Search by disease/procedure/drug/indicator names, synonyms, abbreviations, numerical thresholds, and core mechanisms.
    - Prefer exact textbook passages over broad chapter matches.
    - Cite the closest available location: book title, chapter, section, heading, page when reliable.
    - Do not paste irrelevant surrounding textbook text as evidence.
 
-4. Answer and explain each question.
+5. Answer and explain each question.
    - Use the formats below.
    - For large batches, use the Large Batch Anti-Degradation Protocol.
    - For large or continuous projects, automatically use Continuous Batch and Merge Mode plus Batch QA Checks.
    - When the answer is uncertain, write `拟选` and give the reason plus what needs manual checking.
 
-5. Build review sections after per-question work.
+6. Build review sections after per-question work.
    - Question overview table.
    - Question-knowledge mapping.
    - High-frequency points.
    - Easy-confusion comparisons.
    - Exam-before-memory list.
 
-6. Deliver the requested artifact.
+7. Deliver the requested artifact.
    - If the user requested PDF, create a clean PDF with cover, table of contents when feasible, page numbers, readable tables, and no giant blank gaps.
    - Also provide a short completion note: question count, covered chapters/modules, high-frequency points, and items needing manual review.
 
@@ -866,12 +982,15 @@ Each figure needs a title and a caption explaining what it helps the reader unde
 
 Before final delivery, check:
 
+- Extraction QA has run; unresolved extraction issues are listed in `outputs/qa/extraction_issues.jsonl` and manual-review tables.
 - All recognized questions are present or listed as unreadable.
 - Every question has an answer or an uncertainty marker.
 - Every choice question has option-by-option analysis.
 - Core claims cite uploaded textbook material when available.
 - Mechanism, case, operation, drug, and imaging questions use the right explanation depth.
 - Large batches have a ledger with completed, pending, duplicate, similar, and manual-review counts.
+- Large batches have `outputs/manifest/verified_batches.jsonl`; final merge used that manifest and did not scan old `.done.md` files.
+- `outputs/qa/final_qa.json` exists and passes, or any failures are explicitly reported as blockers/manual-review items.
 - No unfinished questions were compressed into shallow one-line answers.
 - Repeated questions are marked.
 - Tables do not overflow and do not replace real explanations.

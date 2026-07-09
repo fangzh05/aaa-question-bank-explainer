@@ -23,14 +23,20 @@ $env:DEEPSEEK_MODEL="deepseek-v4-flash"
 
 ## Runtime
 
-Default streaming run:
+Default recoverable run:
 
 ```powershell
 python scripts/provider_runtime.py --batch-size auto --micro-batch-size 10 --resume --cleanup
 ```
 
-Use `--no-stream` when you want segmented non-streaming fallback:
+Use `--stream` only when you explicitly want provider chunks printed while still relying on checkpoints, progress files, and QA gates for reliability:
 
 ```powershell
-python scripts/provider_runtime.py --batch-size auto --micro-batch-size 10 --no-stream --resume --cleanup
+python scripts/provider_runtime.py --batch-size auto --stream --resume --cleanup
+```
+
+Final QA gate:
+
+```powershell
+python scripts/qa_final.py --project-root . --input outputs/merged/verified_merged.md
 ```

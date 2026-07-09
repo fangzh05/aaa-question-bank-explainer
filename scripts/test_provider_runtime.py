@@ -125,9 +125,9 @@ def test_streaming_response_writes_answer_chunks_only() -> None:
         assert partial.read_text(encoding="utf-8") == "答案：E"
 
 
-def test_cli_defaults_to_stream_and_can_disable() -> None:
+def test_cli_defaults_to_segmented_and_can_enable_stream() -> None:
     parser = rt.build_arg_parser()
-    assert parser.parse_args([]).stream is True
+    assert parser.parse_args([]).stream is False
     assert parser.parse_args(["--stream"]).stream is True
     assert parser.parse_args(["--no-stream"]).stream is False
 
@@ -302,6 +302,119 @@ def test_resume_interrupt_preserves_completed_micro_batch() -> None:
         checkpoint = rt.read_checkpoint(root)
         assert checkpoint["last_completed_batch"] == "batch001_micro001"
         assert checkpoint["next_question_id"] == "batch001_micro002"
+
+
+def test_checkpoint_and_progress_are_stable_json() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        rt.ensure_runtime_dirs(root)
+        checkpoint = root / "logs" / "checkpoint.json"
+        checkpoint.write_text("", encoding="utf-8")
+        rt.write_checkpoint(root, next_question_id="IM-0101")
+        assert rt.read_checkpoint(root)["next_question_id"] == "IM-0101"
+
+        progress = rt.write_progress_state(
+            root,
+            stage="qa_extraction",
+            current_batch="IM-0001-0100",
+            completed=10,
+            total=100,
+            next_action="repair_from_source",
+        )
+        assert progress["stage"] == "qa_extraction"
+        assert jsonish(root / "logs" / "progress.json")["next_action"] == "repair_from_source"
+        assert "IM-0001-0100" in (root / "logs" / "progress.md").read_text(encoding="utf-8")
+
+
+def jsonish(path: Path) -> dict:
+    import json
+
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_extraction_qa_writes_issues_and_history() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        record = sample_ledger_record("IM-0002")
+        record["type"] = "B1"
+        record["options"] = {"A": "甲"}
+        record["stem"] = "1. 糊在一起的题干\n2. 第二题"
+        issues = rt.detect_extraction_issues([record])
+        issue_types = {issue["issue_type"] for issue in issues}
+        assert "b_type_shared_options_missing" in issue_types
+        assert "possible_stem_option_mix" in issue_types
+
+        path = rt.write_extraction_issues(root, issues)
+        assert path == root / "outputs" / "qa" / "extraction_issues.jsonl"
+        assert "repair_status" in path.read_text(encoding="utf-8")
+
+        repaired = dict(record)
+        repaired["stem"] = "修复后的题干"
+        history = rt.append_question_ledger_history(
+            root,
+            "IM-0002",
+            before=record,
+            after=repaired,
+            reason="repair_from_source",
+            source_lookup="source_page=12",
+        )
+        assert "repair_from_source" in history.read_text(encoding="utf-8")
+
+
+def test_verified_manifest_merge_ignores_unlisted_done_and_partial() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        rt.ensure_runtime_dirs(root)
+        listed = rt.default_done_file(root, "batch001")
+        listed.write_text("good", encoding="utf-8")
+        rt.default_done_file(root, "old_bad_batch").write_text("bad", encoding="utf-8")
+        rt.default_partial_file(root, "batch002").write_text("partial", encoding="utf-8")
+        rt.write_verified_manifest(
+            root,
+            [
+                {
+                    "batch_id": "batch001",
+                    "range_start": "IM-0001",
+                    "range_end": "IM-0100",
+                    "question_count": 100,
+                    "batch_file": listed.relative_to(root).as_posix(),
+                    "qa_report": "outputs/qa/batch001.json",
+                    "status": "qa_passed",
+                    "verified_at": "2026-07-09T00:00:00+08:00",
+                }
+            ],
+        )
+        merged = rt.merge_verified_batches(root)
+        text = merged.read_text(encoding="utf-8")
+        assert "good" in text
+        assert "bad" not in text
+        assert "partial" not in text
+
+
+def test_verified_manifest_required_for_merge() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            rt.merge_verified_batches(td)
+        except ValueError as exc:
+            assert "verified manifest is required" in str(exc)
+        else:
+            raise AssertionError("merge without verified manifest was accepted")
+
+
+def test_run_final_qa_report_catches_residue_and_missing_qid() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        report = rt.run_final_qa(
+            root,
+            "## IM-0001\n答案：A\n【一句话记忆】x\n\n## IM-0001\n答案：A\n属于干扰项",
+            expected_qids=["IM-0001", "IM-0002"],
+        )
+        assert report["status"] == "fail"
+        issue_types = {issue["issue_type"] for issue in report["issues"]}
+        assert "duplicate_question_heading" in issue_types
+        assert "template_or_source_residue" in issue_types
+        assert "missing_expected_qid" in issue_types
+        assert (root / "outputs" / "qa" / "final_qa.json").exists()
 
 
 if __name__ == "__main__":
