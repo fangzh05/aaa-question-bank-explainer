@@ -6,7 +6,25 @@ build-backend = "setuptools.build_meta"
 name = "aaa-question-bank-explainer"
 version = "0.3.0"
 description = "Resumable Chinese medical question-bank explanation pipeline"
+readme = "README.md"
 requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "fangzh05" }]
+keywords = ["codex", "education", "medical", "question-bank", "chinese", "deepseek"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Education",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+
+[project.urls]
+Homepage = "https://github.com/fangzh05/aaa-question-bank-explainer"
+Repository = "https://github.com/fangzh05/aaa-question-bank-explainer"
+Issues = "https://github.com/fangzh05/aaa-question-bank-explainer/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "ruff>=0.5"]

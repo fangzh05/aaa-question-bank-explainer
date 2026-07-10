@@ -1,0 +1,20 @@
+{
+  "project_name": "my-question-bank",
+  "ledger": "outputs/ledger/question_ledger.jsonl",
+  "output_dir": "outputs",
+  "provider": {
+    "prefer": "deepseek",
+    "deepseek_model": "deepseek-v4-flash",
+    "openai_fallback_model": "gpt-5-mini"
+  },
+  "generation": {
+    "batch_size": "auto",
+    "micro_batch_size": 10,
+    "resume": true,
+    "cleanup": true
+  },
+  "quality": {
+    "require_batch_qa": true,
+    "require_final_qa": true
+  }
+}

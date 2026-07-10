@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a reproducible problem in the runtime, QA, or documentation.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Please remove API keys, private medical data, and copyrighted question-bank content."
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: "Minimal steps, command, and expected vs actual behavior."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or traceback
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Runtime/provider
+        - Ledger or QA
+        - Documentation
+        - Installation
