@@ -636,6 +636,135 @@ def test_choice_qa_requires_concrete_analysis_for_every_actual_option() -> None:
         assert any("option B" in issue["message"] for issue in report["issues"])
 
 
+def test_v2_ledger_is_migrated_with_history_and_schema_metadata() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        record = sample_ledger_record()
+        for field in ("group_id", "group_role", "shared_options_id"):
+            record.pop(field)
+        path = root / "outputs" / "ledger" / "question_ledger.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(__import__("json").dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+        loaded = rt.read_question_ledger(root)
+        assert loaded[0]["group_id"] is None
+        assert loaded[0]["shared_options_id"] is None
+        assert loaded[0]["group_role"] == "standalone"
+        metadata = jsonish(root / "outputs" / "ledger" / "schema.json")
+        assert metadata["schema_version"] == 3
+        assert metadata["migration_version"] == "v2-to-v3-group-fields"
+        assert metadata["migration_history"][0]["record_count"] == 1
+        assert "v2-to-v3-group-fields" in (root / "outputs" / "ledger" / "question_ledger_history.jsonl").read_text(
+            encoding="utf-8"
+        )
+
+
+def test_broken_choice_record_enters_ledger_then_is_blocked_by_extraction_qa() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        record = sample_ledger_record()
+        record.update({"type": "A3/A4", "options": {}, "group_id": None, "shared_options_id": None})
+        rt.write_question_ledger(root, [record])
+        issues = rt.detect_extraction_issues(rt.read_question_ledger(root))
+        assert {issue["issue_type"] for issue in issues} >= {"missing_options", "missing_group_id"}
+        try:
+            rt.run_ledger_pipeline(root, 10, env={}, gpt_client=lambda _: "unused")
+        except ValueError as exc:
+            assert "repair_from_source" in str(exc)
+        else:
+            raise AssertionError("broken extraction was allowed into generation")
+
+
+def test_non_contiguous_group_is_reported_without_reordering() -> None:
+    records = [sample_ledger_record(f"IM-000{i}") for i in range(1, 4)]
+    records[0].update({"type": "A3/A4", "group_id": "case-1", "group_role": "case_stem"})
+    records[2].update({"type": "A3/A4", "group_id": "case-1", "group_role": "subquestion"})
+    issues = rt.detect_extraction_issues(records)
+    assert "non_contiguous_group" in {issue["issue_type"] for issue in issues}
+    try:
+        rt.runtime_pipeline.group_records(records)
+    except ValueError as exc:
+        assert "non-contiguous" in str(exc)
+    else:
+        raise AssertionError("non-contiguous group was silently reordered")
+
+
+def test_group_resume_selects_all_members_when_one_member_is_pending() -> None:
+    records = [sample_ledger_record("IM-0001"), sample_ledger_record("IM-0002")]
+    for record in records:
+        record.update({"type": "A3/A4", "group_id": "case-1", "group_role": "subquestion",
+                       "explanation_status": "qa_passed"})
+    records[1]["explanation_status"] = "not_started"
+    batches = rt.plan_ledger_batches(records, {"IM-0001"}, 1)
+    assert [[record["qid"] for record in batch] for batch in batches] == [["IM-0001", "IM-0002"]]
+
+
+def test_non_choice_qa_rejects_empty_and_placeholder_but_accepts_substantive_answer() -> None:
+    record = sample_ledger_record("IM-0100")
+    record.update({"type": "简答题", "options": {}, "provided_answer": None})
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        empty = "## IM-0100\n【原题】\n简述处理原则。\n【参考答案】\n"
+        placeholder = "## IM-0100\n【原题】\n简述处理原则。\n【作答要点】\n需人工核验"
+        valid = "## IM-0100\n【原题】\n简述处理原则。\n【参考答案】\n先评估病情，再分层处理。"
+        assert rt.run_batch_qa(root, "empty", empty, [record])["status"] == "fail"
+        assert rt.run_batch_qa(root, "placeholder", placeholder, [record])["status"] == "fail"
+        assert rt.run_batch_qa(root, "valid", valid, [record])["status"] == "pass"
+
+
+def test_request_identity_changes_when_question_type_changes() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        record = sample_ledger_record()
+        changed = dict(record)
+        changed.update({"type": "简答题", "options": {}, "provided_answer": None})
+        first_text = rt.render_ledger_record(record)
+        changed_text = rt.render_ledger_record(changed)
+        first = rt.build_batch_identity(root, first_text, [record["qid"]], "gpt", "model", records=[record])
+        second = rt.build_batch_identity(root, changed_text, [changed["qid"]], "gpt", "model", records=[changed])
+        assert first["request_identity"] != second["request_identity"]
+
+
+def test_ledger_pipeline_regenerates_stale_batch_for_kb_type_stem_and_prompt_changes() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        record = sample_ledger_record()
+        rt.write_question_ledger(root, [record])
+        calls = {"count": 0}
+
+        def client(prompt: str) -> str:
+            calls["count"] += 1
+            if "【题型】\n简答题" in prompt:
+                return "## IM-0001\n【原题】\n简述处理原则。\n【参考答案】\n先评估病情，再分层处理。"
+            return explanation_for_prompt(prompt)
+
+        def run() -> None:
+            rt.run_ledger_pipeline(root, batch_size=10, micro_batch_size=10, env={}, gpt_client=client)
+
+        run()
+        (root / "knowledge_base").mkdir()
+        (root / "knowledge_base" / "kb.md").write_text("new evidence", encoding="utf-8")
+        run()
+        changed = rt.read_question_ledger(root)[0]
+        changed.update({"type": "简答题", "options": {}, "provided_answer": None, "final_answer": None})
+        rt.write_question_ledger(root, [changed])
+        run()
+        changed = rt.read_question_ledger(root)[0]
+        changed["stem"] = "简述更新后的处理原则。"
+        rt.write_question_ledger(root, [changed])
+        run()
+        old_version = rt.PROMPT_VERSION
+        try:
+            rt.PROMPT_VERSION = "999.0-test"
+            run()
+        finally:
+            rt.PROMPT_VERSION = old_version
+        assert calls["count"] == 5
+        assert len(rt.read_verified_manifest(root)) == 1
+        archived = list((root / "outputs" / "archive" / "batches_replaced").iterdir())
+        assert any(path.suffix == ".md" for path in archived)
+        assert any(path.suffix == ".json" for path in archived)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
