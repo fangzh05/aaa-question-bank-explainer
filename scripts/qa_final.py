@@ -21,7 +21,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     root = Path(args.project_root)
     text = Path(args.input).read_text(encoding="utf-8")
-    report = rt.run_final_qa(root, text, expected_qids=args.expected_qid)
+    report = rt.run_final_qa(root, text, expected_qids=args.expected_qid or None)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["status"] == "pass" else 1
 

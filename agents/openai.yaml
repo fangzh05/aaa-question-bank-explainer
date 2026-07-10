@@ -1,4 +1,4 @@
 interface:
   display_name: "AAA题库解析大师"
-  short_description: "大型医学题库原题答案解析与教材指南来源核对"
-  default_prompt: "Use $question-bank-explainer-zh to turn uploaded question banks and textbooks into a sourced answer-explanation PDF, searching authoritative guidelines when textbook evidence is missing."
+  short_description: "医学题库提取修复、可恢复解析与分层质量核验"
+  default_prompt: "Use $question-bank-explainer-zh to repair this question bank from its sources, generate resumable explanations, and deliver only QA-verified results."
