@@ -16,6 +16,8 @@ Output each question as a machine-parseable `## QID` block. Preserve the stem an
 
 Use 2-4 short paragraphs for clean choice questions. Avoid encyclopedic expansion and repeated templates.
 
+Add a machine-checkable `【选项分析】` section. Write one `A：...` style row for every option actually present in the ledger, including the correct option, and give a concrete reason rather than a generic distractor label.
+
 ## Non-Choice Questions
 
 Preserve the original prompt, then provide a scoring-oriented reference answer, key points, source, explanation, exam-writing order, and common omissions. Do not force a memory line when the format makes it inappropriate; record that exception in QA configuration.

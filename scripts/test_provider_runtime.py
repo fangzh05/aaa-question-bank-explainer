@@ -21,6 +21,9 @@ def sample_ledger_record(qid: str = "IM-0001") -> dict:
         "options": {"A": "甲", "B": "乙"},
         "provided_answer": "A",
         "final_answer": None,
+        "group_id": None,
+        "group_role": "standalone",
+        "shared_options_id": None,
         "evidence_status": "not_started",
         "evidence_level": "E",
         "explanation_status": "not_started",
@@ -34,7 +37,9 @@ def sample_ledger_record(qid: str = "IM-0001") -> dict:
 def explanation_for_prompt(prompt: str) -> str:
     qids = re.findall(r"(?m)^##\s+(IM-\d+)\s*$", prompt)
     return "\n\n".join(
-        f"## {qid}\n\n【原题】\n下列哪项正确？\nA. 甲\nB. 乙\n\n答案：A. 甲\n\n解析正文。\n\n【一句话记忆】\n记住甲。"
+        f"## {qid}\n\n【原题】\n下列哪项正确？\nA. 甲\nB. 乙\n\n答案：A. 甲\n\n解析正文。"
+        f"\n\n【选项分析】\nA：甲符合题干的核心判断。\nB：乙缺少题干要求的条件。"
+        f"\n\n【一句话记忆】\n记住甲。"
         for qid in qids
     )
 
@@ -165,6 +170,7 @@ def test_cli_defaults_to_segmented_and_can_enable_stream() -> None:
     assert parser.parse_args([]).stream is False
     assert parser.parse_args(["--stream"]).stream is True
     assert parser.parse_args(["--no-stream"]).stream is False
+    assert parser.parse_args(["--resume"]).resume is True
 
 
 def test_fixed_prefix_and_dynamic_payload() -> None:
@@ -381,6 +387,8 @@ def test_extraction_qa_writes_issues_and_history() -> None:
         root = Path(td)
         record = sample_ledger_record("IM-0002")
         record["type"] = "B1"
+        record["group_id"] = "b1-group-1"
+        record["group_role"] = "subquestion"
         record["options"] = {"A": "甲"}
         record["stem"] = "1. 糊在一起的题干\n2. 第二题"
         issues = rt.detect_extraction_issues([record])
@@ -542,6 +550,90 @@ def test_ledger_pipeline_batch_size_change_only_processes_pending_qids() -> None
         rt.run_ledger_pipeline(root, batch_size=100, micro_batch_size=10, env={}, gpt_client=client)
         assert [row["question_count"] for row in rt.read_verified_manifest(root)] == [1, 1, 1]
         assert calls["count"] == 3
+
+
+def test_type_aware_prompt_and_qa_allow_non_choice_without_letter_or_memory() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        record = sample_ledger_record("IM-0100")
+        record.update({"type": "简答题", "options": {}, "provided_answer": None})
+        prompt = rt.build_prompt(rt.render_ledger_record(record), "资料", records=[record])
+        assert "不得强制答案字母" in prompt
+        text = "## IM-0100\n\n【原题】\n简述处理原则。\n\n【参考答案】\n先评估，再处理。"
+        assert rt.run_batch_qa(root, "nonchoice", text, [record])["status"] == "pass"
+        rt.write_question_ledger(root, [record])
+        assert rt.run_final_qa(root, text)["status"] == "pass"
+
+
+def test_a3_b1_groups_are_atomic_in_batch_and_micro_batch_plans() -> None:
+    records = []
+    for qid, group_id, qtype in [
+        ("IM-0001", None, "A1"),
+        ("IM-0002", "case-1", "A3/A4"),
+        ("IM-0003", "case-1", "A3/A4"),
+        ("IM-0004", None, "A1"),
+    ]:
+        record = sample_ledger_record(qid)
+        record.update({"type": qtype, "group_id": group_id, "group_role": "subquestion" if group_id else "standalone"})
+        records.append(record)
+    batches = rt.plan_ledger_batches(records, set(), batch_size=2)
+    assert [[r["qid"] for r in batch] for batch in batches] == [
+        ["IM-0001"], ["IM-0002", "IM-0003"], ["IM-0004"]
+    ]
+    micros = rt.runtime_pipeline.plan_group_atomic_micro_batches(records, 2)
+    assert any([r["qid"] for r in micro] == ["IM-0002", "IM-0003"] for micro in micros)
+
+
+def test_request_identity_reuses_deepseek_to_gpt_fallback_output() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        deepseek = rt.build_batch_identity(root, "same", ["IM-0001"], "deepseek", "deepseek-v4")
+        fallback = rt.build_batch_identity(root, "same", ["IM-0001"], "gpt", "gpt-5")
+        assert deepseek["request_identity"] == fallback["request_identity"]
+        assert deepseek["execution_identity"] != fallback["execution_identity"]
+        rt.ensure_runtime_dirs(root)
+        rt._atomic_write_text(rt.batch_identity_file(root, "batch001"), __import__("json").dumps(fallback))
+        assert rt.batch_identity_matches(root, "batch001", deepseek)
+
+
+def test_fallback_result_is_reused_without_calling_provider_again() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        record = sample_ledger_record()
+        text = rt.render_ledger_record(record)
+        calls = {"deepseek": 0, "gpt": 0}
+
+        def deepseek(_prompt: str) -> str:
+            calls["deepseek"] += 1
+            raise RuntimeError("temporary failure")
+
+        def gpt(prompt: str) -> str:
+            calls["gpt"] += 1
+            return explanation_for_prompt(prompt)
+
+        kwargs = {
+            "env": {"DEEPSEEK_API_KEY": "test"},
+            "deepseek_client": deepseek,
+            "gpt_client": gpt,
+            "batch_id": "batch001",
+            "micro_batch_size": 1,
+            "expected_records": [record],
+        }
+        rt.generate_segmented_non_streaming(text, root, **kwargs)
+        rt.generate_segmented_non_streaming(text, root, **kwargs)
+        assert calls == {"deepseek": 1, "gpt": 1}
+        identity = rt.read_batch_identity(root, "batch001_micro001")
+        assert identity["execution_identity"]["fallback_used"] is True
+
+
+def test_choice_qa_requires_concrete_analysis_for_every_actual_option() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        record = sample_ledger_record()
+        bad = "## IM-0001\n【原题】\n题目\n答案：A. 甲\n【选项分析】\nA：正确。\n【一句话记忆】\n记忆。"
+        report = rt.run_batch_qa(td, "choice", bad, [record])
+        kinds = {issue["issue_type"] for issue in report["issues"]}
+        assert "missing_option_specific_analysis" in kinds
+        assert any("option B" in issue["message"] for issue in report["issues"])
 
 
 if __name__ == "__main__":
