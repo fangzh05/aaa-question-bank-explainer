@@ -27,20 +27,35 @@ def build_prompt_prefix(records: list[dict] | None) -> str:
 
 
 def atomic_group_key(record: dict) -> str:
+    # group_id defines case membership; shared_options_id is only the fallback
+    # for B1-style groups that do not have an explicit group_id.
     return record.get("group_id") or record.get("shared_options_id") or f"qid:{record['qid']}"
 
 
 def group_records(records: list[dict]) -> list[list[dict]]:
     groups: list[list[dict]] = []
-    indexes: dict[str, int] = {}
+    closed: set[str] = set()
+    previous_key: str | None = None
     for raw in records:
         record = validate_ledger_record(raw)
         key = atomic_group_key(record)
-        if key not in indexes:
-            indexes[key] = len(groups)
+        if key != previous_key:
+            if key in closed:
+                raise ValueError(f"non-contiguous ledger group: {key}")
+            if previous_key is not None:
+                closed.add(previous_key)
             groups.append([])
-        groups[indexes[key]].append(record)
+        groups[-1].append(record)
+        previous_key = key
     return groups
+
+
+def expand_pending_to_complete_groups(records: list[dict], pending_qids: set[str]) -> list[dict]:
+    selected: list[dict] = []
+    for group in group_records(records):
+        if any(record["qid"] in pending_qids for record in group):
+            selected.extend(group)
+    return selected
 
 
 def plan_group_atomic_batches(records: list[dict], batch_size: int) -> list[list[dict]]:

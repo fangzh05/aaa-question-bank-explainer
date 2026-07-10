@@ -17,6 +17,8 @@ LEDGER_FIELDS = [
     "evidence_status", "evidence_level", "explanation_status", "qa_flags", "duplicate_of",
     "created_at", "updated_at",
 ]
+LEDGER_SCHEMA_VERSION = 3
+LEDGER_MIGRATION_VERSION = "v2-to-v3-group-fields"
 
 
 def is_choice_record(record: dict) -> bool:
@@ -38,8 +40,6 @@ def validate_ledger_record(record: dict) -> dict:
         raise ValueError("ledger stem must be a string")
     if not isinstance(record["options"], dict):
         raise ValueError("ledger options must be an object")
-    if is_choice_record(record) and not record["options"]:
-        raise ValueError("choice-question ledger options must not be empty")
     for field in ("original_number", "source_file", "provided_answer", "final_answer", "duplicate_of"):
         if record[field] is not None and not isinstance(record[field], str):
             raise ValueError(f"ledger {field} must be string or null")
@@ -50,8 +50,6 @@ def validate_ledger_record(record: dict) -> dict:
             raise ValueError(f"ledger {field} must be string or null")
     if record["group_role"] not in GROUP_ROLES:
         raise ValueError("ledger group_role is invalid")
-    if record["type"] in {"A3/A4", "B1"} and not (record["group_id"] or record["shared_options_id"]):
-        raise ValueError(f"{record['type']} record requires group_id or shared_options_id")
     if record["evidence_status"] not in EVIDENCE_STATUSES:
         raise ValueError("ledger evidence_status is invalid")
     if record["evidence_level"] not in EVIDENCE_LEVELS:
@@ -63,3 +61,15 @@ def validate_ledger_record(record: dict) -> dict:
     if not isinstance(record["created_at"], str) or not isinstance(record["updated_at"], str):
         raise ValueError("ledger timestamps must be strings")
     return {field: record[field] for field in LEDGER_FIELDS}
+
+
+def migrate_ledger_record(record: dict) -> tuple[dict, list[str]]:
+    """Upgrade accepted historical ledger rows before strict field/type validation."""
+    migrated = dict(record)
+    changes: list[str] = []
+    defaults = {"group_id": None, "shared_options_id": None, "group_role": "standalone"}
+    for field, default in defaults.items():
+        if field not in migrated:
+            migrated[field] = default
+            changes.append(f"add_{field}")
+    return migrated, changes

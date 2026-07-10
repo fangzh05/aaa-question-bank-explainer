@@ -45,4 +45,16 @@ def validate_question_block(qid: str, block: str, record: dict | None) -> list[d
     else:
         if len(answer_lines) > 1:
             add("answer_field_count", f"{qid} non-choice question may contain at most one answer field")
+        marker = re.search(r"【(?:参考答案|作答要点|答案要点|评分要点)】", block)
+        if not marker:
+            add("missing_non_choice_answer_structure", f"{qid} lacks a reference-answer or answer-points section")
+        else:
+            body = block[marker.end():]
+            body = re.split(r"(?m)^##\s+", body, maxsplit=1)[0].strip()
+            normalized = re.sub(r"[\s\W_]+", "", body)
+            placeholders = {"需人工核验", "待补充", "暂无", "略", "无", "待完善", "占位"}
+            if len(normalized) < 6 or normalized in placeholders or any(
+                normalized.startswith(item) and len(normalized) <= len(item) + 3 for item in placeholders
+            ):
+                add("empty_or_placeholder_non_choice_answer", f"{qid} has no substantive non-choice answer")
     return issues
