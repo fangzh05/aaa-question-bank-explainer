@@ -1,13 +1,9 @@
-"""Small runtime helpers for AAA题库解析大师.
-
-This file is intentionally tiny: provider choice, local knowledge lookup,
-web-search gating, and prompt assembly. It does not own the question-bank
-pipeline or generate full batches by itself.
-"""
+"""Executable resumable pipeline for AAA题库解析大师."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -27,6 +23,8 @@ DEFAULT_TEMPERATURE = 0.2
 DEFAULT_TIMEOUT = 120
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_CONTEXT_CHARS = 5000
+PROMPT_VERSION = "3.0.0"
+SCHEMA_VERSION = "2"
 THINKING_EFFORT = "high"
 LOG_ROTATE_BYTES = 5 * 1024 * 1024
 PROGRESS_FIELDS = [
@@ -112,7 +110,9 @@ EXPLANATION_STATUSES = {
     "manual_review",
 }
 FIXED_PROMPT_PREFIX = """你是医学选择题考试解析助手。
-输出面向医学生刷题复习：保留原题，给出答案，解释题干关键词、正确项机制、错误项排除和一句话记忆。
+严格按输入 QID 输出，每个 QID 恰好出现一次，不得输出范围外题目。
+每题必须包含 `## QID`、`【原题】`、`答案：字母. 选项原文`、解析正文和 `【一句话记忆】`。
+保留完整题干和选项；答案必须与输入选项及题目台账一致；逐项解释错误选项。
 不要写“作为AI”。不要编造教材来源。资料不足、来源冲突或题目污染时标注“需人工核验”。
 默认使用高信息密度的 study-guide answer card 风格，不写百科式长文。
 """
@@ -126,9 +126,14 @@ class ProviderResult:
     used_context: str
     fallback_used: bool = False
     partial_file: str = ""
+    identity: dict | None = None
 
 
 class AbortRequested(RuntimeError):
+    pass
+
+
+class ProviderUnavailable(RuntimeError):
     pass
 
 
@@ -336,6 +341,64 @@ def verified_manifest_file(project_root: Path) -> Path:
     return project_root / "outputs" / "manifest" / "verified_batches.jsonl"
 
 
+def batch_identity_file(project_root: Path, batch_id: str) -> Path:
+    ensure_runtime_dirs(project_root)
+    return project_root / "outputs" / "manifest" / f"{batch_id}.identity.json"
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def knowledge_base_hash(project_root: Path) -> str:
+    kb_dir = project_root / "knowledge_base"
+    digest = hashlib.sha256()
+    if not kb_dir.exists():
+        return digest.hexdigest()
+    for path in sorted(p for p in kb_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".md", ".txt"}):
+        digest.update(path.relative_to(kb_dir).as_posix().encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def build_batch_identity(
+    project_root: Path | str,
+    batch_text: str,
+    qids: list[str],
+    provider: str,
+    model: str,
+) -> dict:
+    project_root = Path(project_root)
+    identity = {
+        "input_sha256": _sha256_text(batch_text),
+        "qids": list(qids),
+        "prompt_version": PROMPT_VERSION,
+        "schema_version": SCHEMA_VERSION,
+        "provider": provider,
+        "model": model,
+        "knowledge_base_hash": knowledge_base_hash(project_root),
+    }
+    identity["identity_sha256"] = _sha256_text(
+        json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    )
+    return identity
+
+
+def read_batch_identity(project_root: Path | str, batch_id: str) -> dict:
+    path = batch_identity_file(Path(project_root), batch_id)
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+
+
+def batch_identity_matches(project_root: Path | str, batch_id: str, expected: dict) -> bool:
+    stored = read_batch_identity(project_root, batch_id)
+    return bool(stored) and stored.get("identity_sha256") == expected.get("identity_sha256")
+
+
 def validate_ledger_record(record: dict) -> dict:
     missing = [field for field in LEDGER_FIELDS if field not in record]
     if missing:
@@ -515,8 +578,8 @@ def validate_verified_batch_record(record: dict) -> dict:
         raise ValueError("verified manifest status must be qa_passed")
     if not isinstance(record["batch_id"], str) or not record["batch_id"]:
         raise ValueError("verified manifest batch_id must be a non-empty string")
-    if not isinstance(record["question_count"], int) or record["question_count"] < 0:
-        raise ValueError("verified manifest question_count must be a non-negative integer")
+    if not isinstance(record["question_count"], int) or record["question_count"] <= 0:
+        raise ValueError("verified manifest question_count must be a positive integer")
     if not isinstance(record["batch_file"], str) or not record["batch_file"]:
         raise ValueError("verified manifest batch_file must be a non-empty string")
     return {field: record[field] for field in VERIFIED_BATCH_FIELDS}
@@ -582,22 +645,31 @@ def merge_verified_batches(project_root: Path | str, output_file: Path | str | N
 def run_final_qa(project_root: Path | str, final_text: str, expected_qids: list[str] | None = None) -> dict:
     project_root = Path(project_root)
     ensure_runtime_dirs(project_root)
-    headings = re.findall(r"^##\s+(.+?)\s*$", final_text, flags=re.M)
-    heading_ids = [h.split()[0].strip("【】") for h in headings]
+    blocks = _question_blocks(final_text)
+    heading_ids = [qid for qid, _ in blocks]
     issues: list[dict] = []
 
     def add(issue_type: str, message: str, severity: str = "error") -> None:
         issues.append({"issue_type": issue_type, "severity": severity, "message": message})
 
+    if not final_text.strip():
+        add("empty_final_output", "final output is empty")
+    if not blocks:
+        add("no_question_blocks", "final output contains no `## QID` question blocks")
     duplicates = sorted({qid for qid in heading_ids if heading_ids.count(qid) > 1})
     if duplicates:
         add("duplicate_question_heading", "duplicated headings: " + ", ".join(duplicates))
-    memory_count = final_text.count("【一句话记忆】")
-    answer_count = len(re.findall(r"答案[:：]", final_text))
-    if headings and memory_count and memory_count != len(headings):
-        add("memory_count_mismatch", f"headings={len(headings)} memory_sentences={memory_count}")
-    if headings and answer_count < len(headings):
-        add("answer_count_too_low", f"headings={len(headings)} answers={answer_count}")
+    memory_count = sum(block.count("【一句话记忆】") for _, block in blocks)
+    answer_count = 0
+    for qid, block in blocks:
+        answers = re.findall(r"(?m)^答案[:：]\s*([^\n]+)$", block)
+        answer_count += len(answers)
+        if len(answers) != 1:
+            add("answer_field_count", f"{qid} must contain exactly one answer field")
+        if block.count("【一句话记忆】") != 1:
+            add("memory_field_count", f"{qid} must contain exactly one memory sentence")
+        if "【原题】" not in block:
+            add("missing_original_question", f"{qid} is missing 【原题】")
     for pattern in [
         "属于干扰项",
         "需核对其适用条件",
@@ -612,13 +684,57 @@ def run_final_qa(project_root: Path | str, final_text: str, expected_qids: list[
             add("template_or_source_residue", f"found residue: {pattern}")
     if re.search(r"(?m)^---\s*\n\s*---\s*$", final_text):
         add("repeated_separator", "repeated horizontal separators found")
-    for qid in expected_qids or []:
-        if qid not in final_text:
-            add("missing_expected_qid", f"missing expected qid: {qid}")
+    ledger_records = read_question_ledger(project_root)
+    ledger_by_qid = {record["qid"]: record for record in ledger_records}
+    if expected_qids is None:
+        expected_qids = [record["qid"] for record in ledger_records]
+    missing = [qid for qid in expected_qids if qid not in heading_ids]
+    extra = [qid for qid in heading_ids if qid not in expected_qids] if expected_qids else []
+    for qid in missing:
+        add("missing_expected_qid", f"missing expected qid: {qid}")
+    for qid in extra:
+        add("unexpected_qid", f"unexpected qid: {qid}")
+    if expected_qids and heading_ids != expected_qids:
+        add("qid_order_or_range_mismatch", "actual QID sequence does not exactly match the ledger")
+
+    for qid, block in blocks:
+        record = ledger_by_qid.get(qid)
+        if not record:
+            continue
+        answers = re.findall(r"(?m)^答案[:：]\s*([^\n]+)$", block)
+        expected = record.get("final_answer") or record.get("provided_answer") or ""
+        expected_match = re.match(r"\s*([A-E])", expected)
+        actual_match = re.match(r"\s*([A-E])(?:[\.、\s]|$)", answers[0]) if len(answers) == 1 else None
+        if expected_match and (not actual_match or expected_match.group(1) != actual_match.group(1)):
+            add("answer_ledger_mismatch", f"{qid} answer does not match ledger")
+        if actual_match and record.get("options"):
+            option_text = str(record["options"].get(actual_match.group(1), "")).strip()
+            if option_text and option_text not in answers[0]:
+                add("answer_option_text_missing", f"{qid} answer omits option text")
+
+    manifest = read_verified_manifest(project_root)
+    if manifest:
+        manifest_count = sum(record["question_count"] for record in manifest)
+        if manifest_count != len(blocks):
+            add("manifest_question_count_mismatch", f"manifest={manifest_count} actual={len(blocks)}")
+        for record in manifest:
+            qa_path = Path(record["qa_report"])
+            if not qa_path.is_absolute():
+                qa_path = project_root / qa_path
+            if not qa_path.exists():
+                add("missing_batch_qa_report", f"missing QA report for {record['batch_id']}")
+                continue
+            try:
+                batch_report = json.loads(qa_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                add("invalid_batch_qa_report", f"invalid QA report for {record['batch_id']}")
+                continue
+            if batch_report.get("status") != "pass":
+                add("batch_qa_not_passed", f"batch QA is not pass for {record['batch_id']}")
 
     report = {
         "status": "pass" if not issues else "fail",
-        "question_headings": len(headings),
+        "question_headings": len(blocks),
         "answer_markers": answer_count,
         "memory_sentences": memory_count,
         "issues": issues,
@@ -744,6 +860,82 @@ def cleanup_runtime_files(
     enforce_retention(project_root / "logs" / "archive", max_archived_logs)
 
 
+def _question_blocks(text: str) -> list[tuple[str, str]]:
+    matches = list(re.finditer(r"(?m)^##\s+([A-Za-z][A-Za-z0-9_-]*-\d+|[A-Za-z]+-\d+)\s*$", text))
+    blocks: list[tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        blocks.append((match.group(1), text[match.start() : end].strip()))
+    return blocks
+
+
+def run_batch_qa(
+    project_root: Path | str,
+    batch_id: str,
+    text: str,
+    expected_records: list[dict] | None = None,
+) -> dict:
+    project_root = Path(project_root)
+    ensure_runtime_dirs(project_root)
+    records = [validate_ledger_record(record) for record in (expected_records or [])]
+    expected_qids = [record["qid"] for record in records]
+    expected_by_qid = {record["qid"]: record for record in records}
+    blocks = _question_blocks(text)
+    actual_qids = [qid for qid, _ in blocks]
+    issues: list[dict] = []
+
+    def add(issue_type: str, message: str) -> None:
+        issues.append({"issue_type": issue_type, "severity": "error", "message": message})
+
+    if not text.strip():
+        add("empty_output", "batch output is empty")
+    if not blocks:
+        add("missing_question_blocks", "no `## QID` question blocks found")
+    if len(actual_qids) != len(set(actual_qids)):
+        add("duplicate_qid", "batch output contains duplicate QID headings")
+    if expected_qids and actual_qids != expected_qids:
+        add("qid_mismatch", f"expected={expected_qids} actual={actual_qids}")
+
+    for qid, block in blocks:
+        if "【原题】" not in block:
+            add("missing_original_question", f"{qid} is missing 【原题】")
+        answer_lines = re.findall(r"(?m)^答案[:：]\s*([^\n]+)$", block)
+        if len(answer_lines) != 1:
+            add("answer_field_count", f"{qid} must contain exactly one answer field")
+        if "【一句话记忆】" not in block:
+            add("missing_memory_sentence", f"{qid} is missing 【一句话记忆】")
+        record = expected_by_qid.get(qid)
+        if record and answer_lines:
+            expected = record.get("final_answer") or record.get("provided_answer") or ""
+            expected_match = re.match(r"\s*([A-E])", expected)
+            actual_match = re.match(r"\s*([A-E])(?:[\.、\s]|$)", answer_lines[0])
+            if expected_match and (not actual_match or actual_match.group(1) != expected_match.group(1)):
+                add("answer_ledger_mismatch", f"{qid} answer does not match ledger")
+            if actual_match and record.get("options"):
+                option_text = str(record["options"].get(actual_match.group(1), "")).strip()
+                if option_text and option_text not in answer_lines[0]:
+                    add("answer_option_text_missing", f"{qid} answer omits option text")
+
+    for residue in ["我将继续处理下一批", "属于干扰项", "需核对其适用条件", "examda", "考试大", "版权所有"]:
+        if residue in text:
+            add("template_or_source_residue", f"found residue: {residue}")
+
+    report = {
+        "status": "pass" if not issues else "fail",
+        "batch_id": batch_id,
+        "expected_qids": expected_qids,
+        "actual_qids": actual_qids,
+        "question_count": len(blocks),
+        "issues": issues,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    _atomic_write_text(
+        project_root / "outputs" / "qa" / f"{batch_id}.json",
+        json.dumps(report, ensure_ascii=False, indent=2),
+    )
+    return report
+
+
 def finalize_successful_batch(
     project_root: Path | str,
     batch_id: str,
@@ -751,13 +943,24 @@ def finalize_successful_batch(
     partial_file: Path | str | None = None,
     keep_partial_after_success: bool = False,
     max_replaced_batches: int = 3,
+    expected_records: list[dict] | None = None,
+    identity: dict | None = None,
 ) -> Path:
     project_root = Path(project_root)
     ensure_runtime_dirs(project_root)
+    qa_report = run_batch_qa(project_root, batch_id, text, expected_records=expected_records)
+    if qa_report["status"] != "pass":
+        write_checkpoint(project_root, status="needs_repair", current_partial_file=str(partial_file or ""))
+        raise ValueError(f"batch QA failed for {batch_id}: {qa_report['issues']}")
     done = default_done_file(project_root, batch_id)
     if done.exists():
         archive_file(done, project_root / "outputs" / "archive" / "batches_replaced", "rerun_replaced")
-    done.write_text(text, encoding="utf-8")
+    _atomic_write_text(done, text, encoding="utf-8")
+    if identity:
+        _atomic_write_text(
+            batch_identity_file(project_root, batch_id),
+            json.dumps(identity, ensure_ascii=False, indent=2),
+        )
     if partial_file:
         partial = Path(partial_file)
         if partial.exists():
@@ -858,8 +1061,8 @@ def retrieve_knowledge_context(
     return context
 
 
-def build_prompt(batch_text: str, retrieved_context: str) -> str:
-    return FIXED_PROMPT_PREFIX + "\n" + build_dynamic_payload(batch_text, retrieved_context)
+def build_prompt(batch_text: str, retrieved_context: str, batch_range: str = "") -> str:
+    return FIXED_PROMPT_PREFIX + "\n" + build_dynamic_payload(batch_text, retrieved_context, batch_range)
 
 
 def build_dynamic_payload(batch_text: str, retrieved_context: str, batch_range: str = "") -> str:
@@ -924,7 +1127,7 @@ def split_micro_batches(batch_text: str, micro_batch_size: int = 10) -> list[str
     lines = batch_text.splitlines()
     questions: list[list[str]] = []
     current: list[str] = []
-    heading = re.compile(r"^\s*(?:#{1,3}\s+)?(?:【[^】]{1,80}】|第\s*\d+\s*题|[A-Z]{0,4}-?\d{1,5}[\.、\)]|\d{1,5}[\.、\)])")
+    heading = re.compile(r"^##\s+(?:[A-Za-z][A-Za-z0-9_-]*-\d+|[A-Za-z]+-\d+)\s*$")
     for line in lines:
         if heading.match(line) and current:
             questions.append(current)
@@ -1060,6 +1263,39 @@ def _call_deepseek(
     raise RuntimeError(f"DeepSeek request failed: {last_error}")
 
 
+def _call_openai(prompt: str, env: dict | None = None, partial_file: Path | None = None) -> str:
+    env = os.environ if env is None else env
+    api_key = env.get("OPENAI_API_KEY")
+    if not api_key:
+        raise ProviderUnavailable(
+            "No GPT provider is configured. Inject gpt_client, set OPENAI_API_KEY, "
+            "or run generation through a Codex host that supplies a client."
+        )
+    model = env.get("OPENAI_MODEL", "gpt-5-mini")
+    base_url = env.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            text = body["choices"][0]["message"]["content"]
+    except (urllib.error.URLError, KeyError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"OpenAI request failed: {exc}") from exc
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("OpenAI returned empty explanation text")
+    if partial_file:
+        _atomic_write_text(partial_file, text)
+    return text
+
+
 def generate_batch_explanation(
     batch_text: str,
     project_root: Path | str = ".",
@@ -1078,14 +1314,22 @@ def generate_batch_explanation(
     env = os.environ if env is None else env
     ensure_runtime_dirs(project_root)
     retrieved = retrieve_knowledge_context(batch_text, project_root)
-    prompt = build_prompt(batch_text, retrieved)
+    progress_range = question_range or batch_id
+    prompt = build_prompt(batch_text, retrieved, progress_range)
     provider = choose_provider(env)
     enable_thinking = should_enable_thinking(batch_text, retrieved)
-    partial_file = default_partial_file(project_root, batch_id)
+    qids = re.findall(r"(?m)^##\s+([A-Za-z][A-Za-z0-9_-]*-\d+|[A-Za-z]+-\d+)\s*$", batch_text)
+    provider_model = (
+        env.get("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL)
+        if provider == "deepseek"
+        else ("injected-gpt-client" if gpt_client else env.get("OPENAI_MODEL", "gpt-5-mini"))
+    )
+    identity = build_batch_identity(project_root, batch_text, qids, provider, provider_model)
+    partial_file = project_root / "outputs" / "partial" / f"{batch_id}.{provider}.attempt01.partial.md"
+    if partial_file.exists():
+        archive_file(partial_file, project_root / "outputs" / "archive" / "partial_failed", "previous_attempt")
     abort_path = Path(abort_file) if abort_file else project_root / "logs" / "abort.flag"
     write_checkpoint(project_root, current_partial_file=str(partial_file), mode="choice_exam", status="running")
-    provider_model = env.get("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL) if provider == "deepseek" else "current-model"
-    progress_range = question_range or batch_id
     if emit_progress_line:
         emit_progress(project_root, provider, provider_model, progress_range, completed, total, str(partial_file), "start")
 
@@ -1100,7 +1344,7 @@ def generate_batch_explanation(
                 _append_log(project_root, "provider_log.md", "DeepSeek thinking enabled: reasoning_effort=high")
             if emit_progress_line:
                 emit_progress(project_root, "deepseek", provider_model, progress_range, min(completed + 1, total), total, str(partial_file), "done")
-            return ProviderResult("deepseek", text, prompt, retrieved, partial_file=str(partial_file))
+            return ProviderResult("deepseek", text, prompt, retrieved, partial_file=str(partial_file), identity=identity)
         except (AbortRequested, KeyboardInterrupt) as exc:
             _append_log(project_root, "provider_log.md", f"Generation interrupted: {exc}")
             write_checkpoint(project_root, current_partial_file=str(partial_file), status="interrupted")
@@ -1109,11 +1353,19 @@ def generate_batch_explanation(
             _append_log(project_root, "provider_log.md", f"DeepSeek error: {exc}")
             print("DeepSeek failed, fallback to GPT.")
 
-    text = gpt_client(prompt) if gpt_client else prompt
-    partial_file.write_text(text, encoding="utf-8")
+    gpt_attempt = 2 if provider == "deepseek" else 1
+    gpt_partial = project_root / "outputs" / "partial" / f"{batch_id}.gpt.attempt{gpt_attempt:02d}.partial.md"
+    if gpt_partial != partial_file and gpt_partial.exists():
+        archive_file(gpt_partial, project_root / "outputs" / "archive" / "partial_failed", "previous_attempt")
+    text = gpt_client(prompt) if gpt_client else _call_openai(prompt, env, gpt_partial)
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("GPT provider returned empty explanation text")
+    _atomic_write_text(gpt_partial, text, encoding="utf-8")
+    gpt_model = env.get("OPENAI_MODEL", "gpt-5-mini") if not gpt_client else "injected-gpt-client"
+    identity = build_batch_identity(project_root, batch_text, qids, "gpt", gpt_model)
     if emit_progress_line:
-        emit_progress(project_root, "gpt", "current-model", progress_range, min(completed + 1, total), total, str(partial_file), "done")
-    return ProviderResult("gpt", text, prompt, retrieved, fallback_used=(provider == "deepseek"), partial_file=str(partial_file))
+        emit_progress(project_root, "gpt", gpt_model, progress_range, min(completed + 1, total), total, str(gpt_partial), "done")
+    return ProviderResult("gpt", text, prompt, retrieved, fallback_used=(provider == "deepseek"), partial_file=str(gpt_partial), identity=identity)
 
 
 def generate_segmented_non_streaming(
@@ -1127,6 +1379,7 @@ def generate_segmented_non_streaming(
     abort_file: Path | str | None = None,
     keep_partial_after_success: bool = False,
     max_replaced_batches: int = 3,
+    expected_records: list[dict] | None = None,
 ) -> ProviderResult:
     project_root = Path(project_root)
     ensure_runtime_dirs(project_root)
@@ -1138,10 +1391,14 @@ def generate_segmented_non_streaming(
     context_used = ""
     provider_used = "gpt"
     fallback_used = False
+    expected_by_qid = {record["qid"]: validate_ledger_record(record) for record in (expected_records or [])}
+    last_identity: dict | None = None
 
     for index, micro_text in enumerate(micro_batches, start=1):
         check_abort(abort_path)
         micro_id = f"{batch_id}_micro{index:03d}"
+        micro_qids = re.findall(r"(?m)^##\s+([A-Za-z][A-Za-z0-9_-]*-\d+|[A-Za-z]+-\d+)\s*$", micro_text)
+        micro_records = [expected_by_qid[qid] for qid in micro_qids if qid in expected_by_qid]
         next_micro_id = f"{batch_id}_micro{index + 1:03d}" if index < len(micro_batches) else ""
         write_checkpoint(
             project_root,
@@ -1151,7 +1408,14 @@ def generate_segmented_non_streaming(
             status="running",
         )
         micro_done = default_done_file(project_root, micro_id)
-        if micro_done.exists():
+        selected_provider = "deepseek" if (os.environ if env is None else env).get("DEEPSEEK_API_KEY") else "gpt"
+        selected_model = (
+            (os.environ if env is None else env).get("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL)
+            if selected_provider == "deepseek"
+            else ("injected-gpt-client" if gpt_client else (os.environ if env is None else env).get("OPENAI_MODEL", "gpt-5-mini"))
+        )
+        expected_identity = build_batch_identity(project_root, micro_text, micro_qids, selected_provider, selected_model)
+        if micro_done.exists() and batch_identity_matches(project_root, micro_id, expected_identity):
             completed_text.append(micro_done.read_text(encoding="utf-8"))
             write_checkpoint(
                 project_root,
@@ -1162,6 +1426,8 @@ def generate_segmented_non_streaming(
                 status="running",
             )
             continue
+        if micro_done.exists():
+            archive_file(micro_done, project_root / "outputs" / "archive" / "batches_replaced", "stale_identity")
 
         result = generate_batch_explanation(
             micro_text,
@@ -1178,6 +1444,7 @@ def generate_segmented_non_streaming(
         )
         provider_used = result.provider
         fallback_used = fallback_used or result.fallback_used
+        last_identity = result.identity
         prompt_used = result.prompt
         context_used = result.used_context
         finalize_successful_batch(
@@ -1187,6 +1454,8 @@ def generate_segmented_non_streaming(
             partial_file=result.partial_file,
             keep_partial_after_success=keep_partial_after_success,
             max_replaced_batches=max_replaced_batches,
+            expected_records=micro_records,
+            identity=result.identity,
         )
         completed_text.append(result.text)
         logical_partial.write_text("\n\n".join(completed_text), encoding="utf-8")
@@ -1200,6 +1469,14 @@ def generate_segmented_non_streaming(
         )
 
     text = "\n\n".join(completed_text)
+    logical_qids = [record["qid"] for record in (expected_records or [])]
+    logical_identity = build_batch_identity(
+        project_root,
+        batch_text,
+        logical_qids,
+        (last_identity or {}).get("provider", provider_used),
+        (last_identity or {}).get("model", "unknown"),
+    )
     final_done = finalize_successful_batch(
         project_root,
         batch_id,
@@ -1207,8 +1484,148 @@ def generate_segmented_non_streaming(
         partial_file=logical_partial,
         keep_partial_after_success=keep_partial_after_success,
         max_replaced_batches=max_replaced_batches,
+        expected_records=expected_records,
+        identity=logical_identity,
     )
-    return ProviderResult(provider_used, text, prompt_used, context_used, fallback_used, partial_file=str(final_done))
+    return ProviderResult(provider_used, text, prompt_used, context_used, fallback_used, partial_file=str(final_done), identity=logical_identity)
+
+
+def render_ledger_record(record: dict) -> str:
+    record = validate_ledger_record(record)
+    options = "\n".join(f"{letter}. {text}" for letter, text in record["options"].items())
+    provided = record.get("final_answer") or record.get("provided_answer") or "需人工核验"
+    return (
+        f"## {record['qid']}\n\n"
+        f"【原题】\n{record['stem']}\n"
+        f"{options}\n\n"
+        f"【台账答案】\n{provided}"
+    ).strip()
+
+
+def verified_qids(project_root: Path | str) -> set[str]:
+    qids: set[str] = set()
+    for path in verified_batch_files_for_merge(project_root) if read_verified_manifest(project_root) else []:
+        qids.update(qid for qid, _ in _question_blocks(path.read_text(encoding="utf-8")))
+    return qids
+
+
+def plan_ledger_batches(records: list[dict], completed_qids: set[str], batch_size: int) -> list[list[dict]]:
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    pending = [
+        validate_ledger_record(record)
+        for record in records
+        if record["qid"] not in completed_qids and record["explanation_status"] != "qa_passed"
+    ]
+    return [pending[start : start + batch_size] for start in range(0, len(pending), batch_size)]
+
+
+def append_verified_batch(project_root: Path | str, record: dict) -> Path:
+    project_root = Path(project_root)
+    records = read_verified_manifest(project_root)
+    records = [existing for existing in records if existing["batch_id"] != record["batch_id"]]
+    records.append(record)
+    return write_verified_manifest(project_root, records)
+
+
+def run_ledger_pipeline(
+    project_root: Path | str,
+    batch_size: int,
+    micro_batch_size: int = 10,
+    env: dict | None = None,
+    deepseek_client: Callable[[str], str] | None = None,
+    gpt_client: Callable[[str], str] | None = None,
+    abort_file: Path | str | None = None,
+    keep_partial_after_success: bool = False,
+    max_replaced_batches: int = 3,
+) -> Path:
+    project_root = Path(project_root)
+    records = read_question_ledger(project_root)
+    if not records:
+        raise ValueError("question ledger is required and must not be empty")
+
+    issues = detect_extraction_issues(records)
+    write_extraction_issues(project_root, issues)
+    blocking = [issue for issue in issues if issue["severity"] in {"error", "manual_review"}]
+    if blocking:
+        write_progress_state(
+            project_root,
+            status="blocked",
+            stage="repair_from_source",
+            failed_reason=f"{len(blocking)} blocking extraction issues",
+            next_action="repair ledger from source, then resume",
+            total=len(records),
+        )
+        raise ValueError("extraction QA failed; repair_from_source is required before generation")
+
+    completed = verified_qids(project_root)
+    batches = plan_ledger_batches(records, completed, batch_size)
+    total = len(records)
+    manifest_index = len(read_verified_manifest(project_root))
+    for offset, batch_records in enumerate(batches, start=1):
+        check_abort(Path(abort_file) if abort_file else project_root / "logs" / "abort.flag")
+        first_qid = batch_records[0]["qid"]
+        last_qid = batch_records[-1]["qid"]
+        batch_id = f"batch{manifest_index + offset:04d}_{first_qid}_{last_qid}"
+        batch_text = "\n\n".join(render_ledger_record(record) for record in batch_records)
+        write_progress_state(
+            project_root,
+            stage="generate_explanations",
+            current_batch=batch_id,
+            current_qid=first_qid,
+            completed=len(completed),
+            total=total,
+            next_action="generate and batch QA",
+        )
+        result = generate_segmented_non_streaming(
+            batch_text,
+            project_root,
+            env=env,
+            deepseek_client=deepseek_client,
+            gpt_client=gpt_client,
+            batch_id=batch_id,
+            micro_batch_size=micro_batch_size,
+            abort_file=abort_file,
+            keep_partial_after_success=keep_partial_after_success,
+            max_replaced_batches=max_replaced_batches,
+            expected_records=batch_records,
+        )
+        batch_file = default_done_file(project_root, batch_id)
+        qa_report = project_root / "outputs" / "qa" / f"{batch_id}.json"
+        append_verified_batch(
+            project_root,
+            {
+                "batch_id": batch_id,
+                "range_start": first_qid,
+                "range_end": last_qid,
+                "question_count": len(batch_records),
+                "batch_file": batch_file.relative_to(project_root).as_posix(),
+                "qa_report": qa_report.relative_to(project_root).as_posix(),
+                "status": "qa_passed",
+                "verified_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            },
+        )
+        completed.update(record["qid"] for record in batch_records)
+        for record in records:
+            if record["qid"] in completed:
+                record["explanation_status"] = "qa_passed"
+                record["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        write_question_ledger(project_root, records)
+        _append_log(project_root, "provider_log.md", f"verified {batch_id} with provider={result.provider}")
+
+    merged = merge_verified_batches(project_root)
+    report = run_final_qa(project_root, merged.read_text(encoding="utf-8"), expected_qids=None)
+    if report["status"] != "pass":
+        raise ValueError(f"final QA failed: {report['issues']}")
+    write_progress_state(
+        project_root,
+        status="completed",
+        stage="qa_final",
+        completed=total,
+        total=total,
+        next_action="deliver verified merged output",
+    )
+    return merged
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1255,14 +1672,34 @@ def _main(argv: list[str] | None = None) -> int:
     if args.batch_size == "auto":
         size = choose_batch_size(args.exam_mode, high_risk=False)
         _append_log(root, "provider_log.md", f"auto batch size: {size}")
+    else:
+        try:
+            size = int(args.batch_size)
+        except ValueError:
+            parser.error("--batch-size must be `auto` or a positive integer")
+        if size <= 0:
+            parser.error("--batch-size must be positive")
     if args.resume:
         _append_log(root, "provider_log.md", f"resume checkpoint: {read_checkpoint(root)}")
 
-    batch_text = Path(args.input).read_text(encoding="utf-8") if args.input else sys.stdin.read()
     abort_file = Path(args.abort_file)
     if not abort_file.is_absolute():
         abort_file = root / abort_file
     try:
+        if not args.input and question_ledger_file(root).exists():
+            run_ledger_pipeline(
+                root,
+                batch_size=size,
+                micro_batch_size=args.micro_batch_size,
+                abort_file=abort_file,
+                keep_partial_after_success=keep_partial_after_success,
+                max_replaced_batches=args.max_replaced_batches,
+            )
+            return 0
+
+        batch_text = Path(args.input).read_text(encoding="utf-8") if args.input else sys.stdin.read()
+        if not batch_text.strip():
+            raise ValueError("input is empty and no question ledger was found")
         if args.stream:
             result = generate_batch_explanation(
                 batch_text,
@@ -1295,6 +1732,12 @@ def _main(argv: list[str] | None = None) -> int:
         _append_log(root, "provider_log.md", f"aborted: {exc}")
         write_checkpoint(root, status="interrupted")
         return 130
+    except (ProviderUnavailable, RuntimeError, ValueError, FileNotFoundError) as exc:
+        _append_log(root, "provider_log.md", f"failed: {exc}")
+        write_checkpoint(root, status="failed")
+        write_progress_state(root, status="failed", failed_reason=str(exc), next_action="inspect logs and repair")
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -29,6 +31,14 @@ def sample_ledger_record(qid: str = "IM-0001") -> dict:
     }
 
 
+def explanation_for_prompt(prompt: str) -> str:
+    qids = re.findall(r"(?m)^##\s+(IM-\d+)\s*$", prompt)
+    return "\n\n".join(
+        f"## {qid}\n\n【原题】\n下列哪项正确？\nA. 甲\nB. 乙\n\n答案：A. 甲\n\n解析正文。\n\n【一句话记忆】\n记住甲。"
+        for qid in qids
+    )
+
+
 def test_no_key_uses_gpt() -> None:
     with tempfile.TemporaryDirectory() as td:
         result = rt.generate_batch_explanation(
@@ -39,6 +49,31 @@ def test_no_key_uses_gpt() -> None:
         )
         assert result.provider == "gpt"
         assert "未检索到额外参考资料" in result.prompt
+
+
+def test_no_provider_fails_closed() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            rt.generate_batch_explanation("## IM-0001\n题目", td, env={})
+        except rt.ProviderUnavailable as exc:
+            assert "No GPT provider is configured" in str(exc)
+        else:
+            raise AssertionError("missing provider incorrectly returned prompt text")
+
+
+def test_cli_fails_closed_without_provider() -> None:
+    saved = {key: os.environ.pop(key, None) for key in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY")}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "input.md"
+            source.write_text("## IM-0001\n题目", encoding="utf-8")
+            assert rt._main(["--project-root", str(root), "--input", str(source), "--batch-id", "test"]) == 2
+            assert not list((root / "outputs" / "batches").glob("*.done.md"))
+    finally:
+        for key, value in saved.items():
+            if value is not None:
+                os.environ[key] = value
 
 
 def test_key_uses_deepseek() -> None:
@@ -133,11 +168,12 @@ def test_cli_defaults_to_segmented_and_can_enable_stream() -> None:
 
 
 def test_fixed_prefix_and_dynamic_payload() -> None:
-    prompt = rt.build_prompt("Q1", "CTX")
+    prompt = rt.build_prompt("Q1", "CTX", "IM-0001-0010")
     assert prompt.startswith(rt.FIXED_PROMPT_PREFIX)
     assert "---DYNAMIC_BATCH_PAYLOAD_START---" in prompt
     assert "【参考资料】\nCTX" in prompt
     assert "【原题与原答案】\nQ1" in prompt
+    assert "【本批题目范围】\nIM-0001-0010" in prompt
 
 
 def test_partial_checkpoint_and_abort_helpers() -> None:
@@ -186,15 +222,17 @@ def test_finalize_archives_replaced_done_and_cleans_partial() -> None:
         rt.ensure_runtime_dirs(root)
         partial = rt.default_partial_file(root, "batch001")
         partial.write_text("partial", encoding="utf-8")
-        first = rt.finalize_successful_batch(root, "batch001", "done-v1", partial_file=partial)
-        assert first.read_text(encoding="utf-8") == "done-v1"
+        first_text = explanation_for_prompt("## IM-0001")
+        first = rt.finalize_successful_batch(root, "batch001", first_text, partial_file=partial)
+        assert first.read_text(encoding="utf-8") == first_text
         assert not partial.exists()
 
-        rt.finalize_successful_batch(root, "batch001", "done-v2")
-        assert first.read_text(encoding="utf-8") == "done-v2"
+        second_text = first_text.replace("解析正文。", "新版解析正文。")
+        rt.finalize_successful_batch(root, "batch001", second_text)
+        assert first.read_text(encoding="utf-8") == second_text
         archived = list((root / "outputs" / "archive" / "batches_replaced").glob("*.md"))
         assert len(archived) == 1
-        assert archived[0].read_text(encoding="utf-8") == "done-v1"
+        assert archived[0].read_text(encoding="utf-8") == first_text
 
 
 def test_keep_successful_partial_after_success() -> None:
@@ -203,7 +241,13 @@ def test_keep_successful_partial_after_success() -> None:
         rt.ensure_runtime_dirs(root)
         partial = rt.default_partial_file(root, "batch002")
         partial.write_text("partial", encoding="utf-8")
-        rt.finalize_successful_batch(root, "batch002", "done", partial_file=partial, keep_partial_after_success=True)
+        rt.finalize_successful_batch(
+            root,
+            "batch002",
+            explanation_for_prompt("## IM-0002"),
+            partial_file=partial,
+            keep_partial_after_success=True,
+        )
         assert not partial.exists()
         archived = list((root / "outputs" / "archive" / "partial_passed").glob("*.md"))
         assert len(archived) == 1
@@ -279,11 +323,11 @@ def test_resume_interrupt_preserves_completed_micro_batch() -> None:
             calls["count"] += 1
             if calls["count"] == 2:
                 raise KeyboardInterrupt("stop")
-            return f"micro-{calls['count']}"
+            return explanation_for_prompt(prompt)
 
         try:
             rt.generate_segmented_non_streaming(
-                "1. 第一题\n答案：A\n2. 第二题\n答案：B",
+                "## IM-0001\n第一题\n\n## IM-0002\n第二题",
                 root,
                 env={},
                 gpt_client=client,
@@ -297,7 +341,7 @@ def test_resume_interrupt_preserves_completed_micro_batch() -> None:
 
         first_done = rt.default_done_file(root, "batch001_micro001")
         second_done = rt.default_done_file(root, "batch001_micro002")
-        assert first_done.read_text(encoding="utf-8") == "micro-1"
+        assert "## IM-0001" in first_done.read_text(encoding="utf-8")
         assert not second_done.exists()
         checkpoint = rt.read_checkpoint(root)
         assert checkpoint["last_completed_batch"] == "batch001_micro001"
@@ -415,6 +459,89 @@ def test_run_final_qa_report_catches_residue_and_missing_qid() -> None:
         assert "template_or_source_residue" in issue_types
         assert "missing_expected_qid" in issue_types
         assert (root / "outputs" / "qa" / "final_qa.json").exists()
+
+
+def test_final_qa_rejects_empty_output() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        report = rt.run_final_qa(td, "", expected_qids=[])
+        assert report["status"] == "fail"
+        issue_types = {issue["issue_type"] for issue in report["issues"]}
+        assert "empty_final_output" in issue_types
+        assert "no_question_blocks" in issue_types
+
+
+def test_batch_qa_gate_refuses_bad_done_file() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        partial = rt.default_partial_file(root, "badbatch")
+        partial.write_text("bad partial", encoding="utf-8")
+        try:
+            rt.finalize_successful_batch(root, "badbatch", "prompt text", partial_file=partial)
+        except ValueError as exc:
+            assert "batch QA failed" in str(exc)
+        else:
+            raise AssertionError("invalid output was promoted to done")
+        assert partial.exists()
+        assert not rt.default_done_file(root, "badbatch").exists()
+
+
+def test_changed_input_invalidates_completed_micro_batch() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        calls = {"count": 0}
+
+        def client(prompt: str) -> str:
+            calls["count"] += 1
+            return explanation_for_prompt(prompt)
+
+        record = sample_ledger_record("IM-0001")
+        first = rt.render_ledger_record(record)
+        rt.generate_segmented_non_streaming(
+            first,
+            root,
+            env={},
+            gpt_client=client,
+            batch_id="batch001",
+            micro_batch_size=1,
+            expected_records=[record],
+        )
+        changed = dict(record)
+        changed["stem"] = "下列哪项最正确？"
+        rt.generate_segmented_non_streaming(
+            rt.render_ledger_record(changed),
+            root,
+            env={},
+            gpt_client=client,
+            batch_id="batch001",
+            micro_batch_size=1,
+            expected_records=[changed],
+        )
+        assert calls["count"] == 2
+        assert list((root / "outputs" / "archive" / "batches_replaced").glob("*.md"))
+
+
+def test_ledger_pipeline_batch_size_change_only_processes_pending_qids() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        records = [sample_ledger_record("IM-0001"), sample_ledger_record("IM-0002")]
+        rt.write_question_ledger(root, records)
+        calls = {"count": 0}
+
+        def client(prompt: str) -> str:
+            calls["count"] += 1
+            return explanation_for_prompt(prompt)
+
+        merged = rt.run_ledger_pipeline(root, batch_size=1, micro_batch_size=1, env={}, gpt_client=client)
+        assert [row["question_count"] for row in rt.read_verified_manifest(root)] == [1, 1]
+        assert calls["count"] == 2
+        assert rt.run_final_qa(root, merged.read_text(encoding="utf-8"))["status"] == "pass"
+
+        updated = rt.read_question_ledger(root)
+        updated.append(sample_ledger_record("IM-0003"))
+        rt.write_question_ledger(root, updated)
+        rt.run_ledger_pipeline(root, batch_size=100, micro_batch_size=10, env={}, gpt_client=client)
+        assert [row["question_count"] for row in rt.read_verified_manifest(root)] == [1, 1, 1]
+        assert calls["count"] == 3
 
 
 if __name__ == "__main__":
