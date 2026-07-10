@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose an improvement with a clear user need and validation plan.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Effect on ledger, QA, output, or provider behavior
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
