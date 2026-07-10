@@ -52,7 +52,7 @@ Use smaller units for OCR noise, answer conflicts, diagnostic standards, dosages
 
 ## Batch Identity
 
-Store and compare:
+Store request identity separately from execution identity. Request identity controls reuse:
 
 ```json
 {
@@ -60,16 +60,16 @@ Store and compare:
   "qids": ["IM-0001", "IM-0002"],
   "prompt_version": "3.0.0",
   "schema_version": "2",
-  "provider": "deepseek",
-  "model": "...",
   "knowledge_base_hash": "...",
-  "identity_sha256": "..."
+  "request_identity_sha256": "..."
 }
 ```
 
-Reuse a completed unit only when `identity_sha256` matches. Archive stale output and regenerate the affected pending unit.
+Store provider, model, fallback status, and execution hash under `execution_identity`. Reuse a completed unit when request identity matches, even when a normal DeepSeek failure caused GPT fallback. Archive and regenerate only when input, QIDs, prompt, schema, or knowledge-base identity changes.
 
 ## Interrupt And Resume
+
+Ledger pipelines resume automatically on every invocation. Keep `--resume` only as a deprecated no-op for old command compatibility; do not require it for recovery.
 
 Write checkpoint and progress atomically. On abort, timeout, Ctrl+C, provider failure without fallback, or `logs/abort.flag`:
 

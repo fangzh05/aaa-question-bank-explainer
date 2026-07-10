@@ -12,10 +12,15 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
+from aaa_qb_runtime import cli as runtime_cli
+from aaa_qb_runtime import pipeline as runtime_pipeline
+from aaa_qb_runtime import qa as runtime_qa
+from aaa_qb_runtime import schemas as runtime_schemas
+from aaa_qb_runtime import storage as runtime_storage
+from aaa_qb_runtime.providers import ProviderResult, ProviderUnavailable
 
 DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-flash"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
@@ -23,8 +28,8 @@ DEFAULT_TEMPERATURE = 0.2
 DEFAULT_TIMEOUT = 120
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_CONTEXT_CHARS = 5000
-PROMPT_VERSION = "3.0.0"
-SCHEMA_VERSION = "2"
+PROMPT_VERSION = "4.0.0"
+SCHEMA_VERSION = "3"
 THINKING_EFFORT = "high"
 LOG_ROTATE_BYTES = 5 * 1024 * 1024
 PROGRESS_FIELDS = [
@@ -71,6 +76,9 @@ LEDGER_FIELDS = [
     "options",
     "provided_answer",
     "final_answer",
+    "group_id",
+    "group_role",
+    "shared_options_id",
     "evidence_status",
     "evidence_level",
     "explanation_status",
@@ -109,31 +117,10 @@ EXPLANATION_STATUSES = {
     "needs_repair",
     "manual_review",
 }
-FIXED_PROMPT_PREFIX = """你是医学选择题考试解析助手。
-严格按输入 QID 输出，每个 QID 恰好出现一次，不得输出范围外题目。
-每题必须包含 `## QID`、`【原题】`、`答案：字母. 选项原文`、解析正文和 `【一句话记忆】`。
-保留完整题干和选项；答案必须与输入选项及题目台账一致；逐项解释错误选项。
-不要写“作为AI”。不要编造教材来源。资料不足、来源冲突或题目污染时标注“需人工核验”。
-默认使用高信息密度的 study-guide answer card 风格，不写百科式长文。
-"""
-
-
-@dataclass
-class ProviderResult:
-    provider: str
-    text: str
-    prompt: str
-    used_context: str
-    fallback_used: bool = False
-    partial_file: str = ""
-    identity: dict | None = None
+FIXED_PROMPT_PREFIX = runtime_pipeline.build_prompt_prefix(None)
 
 
 class AbortRequested(RuntimeError):
-    pass
-
-
-class ProviderUnavailable(RuntimeError):
     pass
 
 
@@ -367,21 +354,20 @@ def build_batch_identity(
     qids: list[str],
     provider: str,
     model: str,
+    fallback_used: bool = False,
 ) -> dict:
     project_root = Path(project_root)
-    identity = {
-        "input_sha256": _sha256_text(batch_text),
-        "qids": list(qids),
-        "prompt_version": PROMPT_VERSION,
-        "schema_version": SCHEMA_VERSION,
-        "provider": provider,
-        "model": model,
-        "knowledge_base_hash": knowledge_base_hash(project_root),
-    }
-    identity["identity_sha256"] = _sha256_text(
-        json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    request_identity = runtime_storage.build_request_identity(
+        input_sha256=_sha256_text(batch_text),
+        qids=qids,
+        prompt_version=PROMPT_VERSION,
+        schema_version=SCHEMA_VERSION,
+        knowledge_base_hash=knowledge_base_hash(project_root),
     )
-    return identity
+    execution_identity = runtime_storage.build_execution_identity(
+        request_identity, provider=provider, model=model, fallback_used=fallback_used
+    )
+    return {"request_identity": request_identity, "execution_identity": execution_identity}
 
 
 def read_batch_identity(project_root: Path | str, batch_id: str) -> dict:
@@ -396,49 +382,11 @@ def read_batch_identity(project_root: Path | str, batch_id: str) -> dict:
 
 def batch_identity_matches(project_root: Path | str, batch_id: str, expected: dict) -> bool:
     stored = read_batch_identity(project_root, batch_id)
-    return bool(stored) and stored.get("identity_sha256") == expected.get("identity_sha256")
+    return runtime_storage.request_identity_matches(stored, expected)
 
 
 def validate_ledger_record(record: dict) -> dict:
-    missing = [field for field in LEDGER_FIELDS if field not in record]
-    if missing:
-        raise ValueError(f"ledger record missing fields: {', '.join(missing)}")
-    extra = [field for field in record if field not in LEDGER_FIELDS]
-    if extra:
-        raise ValueError(f"ledger record has unknown fields: {', '.join(extra)}")
-    if not isinstance(record["qid"], str) or not record["qid"].strip():
-        raise ValueError("ledger qid must be a non-empty string")
-    if record["original_number"] is not None and not isinstance(record["original_number"], str):
-        raise ValueError("ledger original_number must be string or null")
-    if record["source_file"] is not None and not isinstance(record["source_file"], str):
-        raise ValueError("ledger source_file must be string or null")
-    if record["source_page"] is not None and not isinstance(record["source_page"], int):
-        raise ValueError("ledger source_page must be integer or null")
-    if record["type"] not in QUESTION_TYPES:
-        raise ValueError(f"ledger type must be one of: {', '.join(sorted(QUESTION_TYPES))}")
-    if not isinstance(record["stem"], str):
-        raise ValueError("ledger stem must be a string")
-    if not isinstance(record["options"], dict):
-        raise ValueError("ledger options must be an object")
-    if record["provided_answer"] is not None and not isinstance(record["provided_answer"], str):
-        raise ValueError("ledger provided_answer must be string or null")
-    if record["final_answer"] is not None and not isinstance(record["final_answer"], str):
-        raise ValueError("ledger final_answer must be string or null")
-    if record["evidence_status"] not in EVIDENCE_STATUSES:
-        raise ValueError(f"ledger evidence_status must be one of: {', '.join(sorted(EVIDENCE_STATUSES))}")
-    if record["evidence_level"] not in EVIDENCE_LEVELS:
-        raise ValueError("ledger evidence_level must be one of: A, B, C, D, E")
-    if record["explanation_status"] not in EXPLANATION_STATUSES:
-        raise ValueError(
-            f"ledger explanation_status must be one of: {', '.join(sorted(EXPLANATION_STATUSES))}"
-        )
-    if not isinstance(record["qa_flags"], list) or not all(isinstance(flag, str) for flag in record["qa_flags"]):
-        raise ValueError("ledger qa_flags must be an array of strings")
-    if record["duplicate_of"] is not None and not isinstance(record["duplicate_of"], str):
-        raise ValueError("ledger duplicate_of must be string or null")
-    if not isinstance(record["created_at"], str) or not isinstance(record["updated_at"], str):
-        raise ValueError("ledger timestamps must be strings")
-    return {field: record[field] for field in LEDGER_FIELDS}
+    return runtime_schemas.validate_ledger_record(record)
 
 
 def write_question_ledger(project_root: Path | str, records: list[dict]) -> Path:
@@ -664,12 +612,6 @@ def run_final_qa(project_root: Path | str, final_text: str, expected_qids: list[
     for qid, block in blocks:
         answers = re.findall(r"(?m)^答案[:：]\s*([^\n]+)$", block)
         answer_count += len(answers)
-        if len(answers) != 1:
-            add("answer_field_count", f"{qid} must contain exactly one answer field")
-        if block.count("【一句话记忆】") != 1:
-            add("memory_field_count", f"{qid} must contain exactly one memory sentence")
-        if "【原题】" not in block:
-            add("missing_original_question", f"{qid} is missing 【原题】")
     for pattern in [
         "属于干扰项",
         "需核对其适用条件",
@@ -699,18 +641,7 @@ def run_final_qa(project_root: Path | str, final_text: str, expected_qids: list[
 
     for qid, block in blocks:
         record = ledger_by_qid.get(qid)
-        if not record:
-            continue
-        answers = re.findall(r"(?m)^答案[:：]\s*([^\n]+)$", block)
-        expected = record.get("final_answer") or record.get("provided_answer") or ""
-        expected_match = re.match(r"\s*([A-E])", expected)
-        actual_match = re.match(r"\s*([A-E])(?:[\.、\s]|$)", answers[0]) if len(answers) == 1 else None
-        if expected_match and (not actual_match or expected_match.group(1) != actual_match.group(1)):
-            add("answer_ledger_mismatch", f"{qid} answer does not match ledger")
-        if actual_match and record.get("options"):
-            option_text = str(record["options"].get(actual_match.group(1), "")).strip()
-            if option_text and option_text not in answers[0]:
-                add("answer_option_text_missing", f"{qid} answer omits option text")
+        issues.extend(runtime_qa.validate_question_block(qid, block, record))
 
     manifest = read_verified_manifest(project_root)
     if manifest:
@@ -897,24 +828,8 @@ def run_batch_qa(
         add("qid_mismatch", f"expected={expected_qids} actual={actual_qids}")
 
     for qid, block in blocks:
-        if "【原题】" not in block:
-            add("missing_original_question", f"{qid} is missing 【原题】")
-        answer_lines = re.findall(r"(?m)^答案[:：]\s*([^\n]+)$", block)
-        if len(answer_lines) != 1:
-            add("answer_field_count", f"{qid} must contain exactly one answer field")
-        if "【一句话记忆】" not in block:
-            add("missing_memory_sentence", f"{qid} is missing 【一句话记忆】")
         record = expected_by_qid.get(qid)
-        if record and answer_lines:
-            expected = record.get("final_answer") or record.get("provided_answer") or ""
-            expected_match = re.match(r"\s*([A-E])", expected)
-            actual_match = re.match(r"\s*([A-E])(?:[\.、\s]|$)", answer_lines[0])
-            if expected_match and (not actual_match or actual_match.group(1) != expected_match.group(1)):
-                add("answer_ledger_mismatch", f"{qid} answer does not match ledger")
-            if actual_match and record.get("options"):
-                option_text = str(record["options"].get(actual_match.group(1), "")).strip()
-                if option_text and option_text not in answer_lines[0]:
-                    add("answer_option_text_missing", f"{qid} answer omits option text")
+        issues.extend(runtime_qa.validate_question_block(qid, block, record))
 
     for residue in ["我将继续处理下一批", "属于干扰项", "需核对其适用条件", "examda", "考试大", "版权所有"]:
         if residue in text:
@@ -1061,8 +976,15 @@ def retrieve_knowledge_context(
     return context
 
 
-def build_prompt(batch_text: str, retrieved_context: str, batch_range: str = "") -> str:
-    return FIXED_PROMPT_PREFIX + "\n" + build_dynamic_payload(batch_text, retrieved_context, batch_range)
+def build_prompt(
+    batch_text: str,
+    retrieved_context: str,
+    batch_range: str = "",
+    records: list[dict] | None = None,
+) -> str:
+    return runtime_pipeline.build_prompt_prefix(records) + "\n" + build_dynamic_payload(
+        batch_text, retrieved_context, batch_range
+    )
 
 
 def build_dynamic_payload(batch_text: str, retrieved_context: str, batch_range: str = "") -> str:
@@ -1309,13 +1231,14 @@ def generate_batch_explanation(
     completed: int = 0,
     total: int = 1,
     emit_progress_line: bool = True,
+    expected_records: list[dict] | None = None,
 ) -> ProviderResult:
     project_root = Path(project_root)
     env = os.environ if env is None else env
     ensure_runtime_dirs(project_root)
     retrieved = retrieve_knowledge_context(batch_text, project_root)
     progress_range = question_range or batch_id
-    prompt = build_prompt(batch_text, retrieved, progress_range)
+    prompt = build_prompt(batch_text, retrieved, progress_range, records=expected_records)
     provider = choose_provider(env)
     enable_thinking = should_enable_thinking(batch_text, retrieved)
     qids = re.findall(r"(?m)^##\s+([A-Za-z][A-Za-z0-9_-]*-\d+|[A-Za-z]+-\d+)\s*$", batch_text)
@@ -1362,7 +1285,14 @@ def generate_batch_explanation(
         raise RuntimeError("GPT provider returned empty explanation text")
     _atomic_write_text(gpt_partial, text, encoding="utf-8")
     gpt_model = env.get("OPENAI_MODEL", "gpt-5-mini") if not gpt_client else "injected-gpt-client"
-    identity = build_batch_identity(project_root, batch_text, qids, "gpt", gpt_model)
+    identity = build_batch_identity(
+        project_root,
+        batch_text,
+        qids,
+        "gpt",
+        gpt_model,
+        fallback_used=provider == "deepseek",
+    )
     if emit_progress_line:
         emit_progress(project_root, "gpt", gpt_model, progress_range, min(completed + 1, total), total, str(gpt_partial), "done")
     return ProviderResult("gpt", text, prompt, retrieved, fallback_used=(provider == "deepseek"), partial_file=str(gpt_partial), identity=identity)
@@ -1384,14 +1314,19 @@ def generate_segmented_non_streaming(
     project_root = Path(project_root)
     ensure_runtime_dirs(project_root)
     abort_path = Path(abort_file) if abort_file else project_root / "logs" / "abort.flag"
-    micro_batches = split_micro_batches(batch_text, micro_batch_size)
+    expected_records = [validate_ledger_record(record) for record in (expected_records or [])]
+    if expected_records:
+        record_groups = runtime_pipeline.plan_group_atomic_micro_batches(expected_records, micro_batch_size)
+        micro_batches = ["\n\n".join(render_ledger_record(record) for record in group) for group in record_groups]
+    else:
+        micro_batches = split_micro_batches(batch_text, micro_batch_size)
     logical_partial = default_partial_file(project_root, batch_id)
     completed_text: list[str] = []
     prompt_used = ""
     context_used = ""
     provider_used = "gpt"
     fallback_used = False
-    expected_by_qid = {record["qid"]: validate_ledger_record(record) for record in (expected_records or [])}
+    expected_by_qid = {record["qid"]: record for record in expected_records}
     last_identity: dict | None = None
 
     for index, micro_text in enumerate(micro_batches, start=1):
@@ -1441,6 +1376,7 @@ def generate_segmented_non_streaming(
             question_range=micro_id,
             completed=index - 1,
             total=len(micro_batches),
+            expected_records=micro_records,
         )
         provider_used = result.provider
         fallback_used = fallback_used or result.fallback_used
@@ -1474,8 +1410,8 @@ def generate_segmented_non_streaming(
         project_root,
         batch_text,
         logical_qids,
-        (last_identity or {}).get("provider", provider_used),
-        (last_identity or {}).get("model", "unknown"),
+        (last_identity or {}).get("execution_identity", {}).get("provider", provider_used),
+        (last_identity or {}).get("execution_identity", {}).get("model", "unknown"),
     )
     final_done = finalize_successful_batch(
         project_root,
@@ -1517,7 +1453,7 @@ def plan_ledger_batches(records: list[dict], completed_qids: set[str], batch_siz
         for record in records
         if record["qid"] not in completed_qids and record["explanation_status"] != "qa_passed"
     ]
-    return [pending[start : start + batch_size] for start in range(0, len(pending), batch_size)]
+    return runtime_pipeline.plan_group_atomic_batches(pending, batch_size)
 
 
 def append_verified_batch(project_root: Path | str, record: dict) -> Path:
@@ -1629,25 +1565,7 @@ def run_ledger_pipeline(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--project-root", default=".")
-    parser.add_argument("--input")
-    parser.add_argument("--batch-id", default="batch")
-    parser.add_argument("--stream", dest="stream", action="store_true", default=False)
-    parser.add_argument("--no-stream", dest="stream", action="store_false")
-    parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--batch-size", default="auto")
-    parser.add_argument("--micro-batch-size", type=int, default=10)
-    parser.add_argument("--exam-mode", action="store_true")
-    parser.add_argument("--abort-file", default="logs/abort.flag")
-    parser.add_argument("--cleanup", dest="cleanup", action="store_true", default=True)
-    parser.add_argument("--no-cleanup", dest="cleanup", action="store_false")
-    parser.add_argument("--keep-partial-after-success", action="store_true")
-    parser.add_argument("--max-failed-partials", type=int, default=5)
-    parser.add_argument("--max-replaced-batches", type=int, default=3)
-    parser.add_argument("--max-archived-logs", type=int, default=10)
-    parser.add_argument("--resume-all", action="store_true")
-    return parser
+    return runtime_cli.build_arg_parser()
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -1679,8 +1597,8 @@ def _main(argv: list[str] | None = None) -> int:
             parser.error("--batch-size must be `auto` or a positive integer")
         if size <= 0:
             parser.error("--batch-size must be positive")
-    if args.resume:
-        _append_log(root, "provider_log.md", f"resume checkpoint: {read_checkpoint(root)}")
+    runtime_cli.note_legacy_resume_flag(args.resume)
+    _append_log(root, "provider_log.md", f"automatic resume checkpoint: {read_checkpoint(root)}")
 
     abort_file = Path(args.abort_file)
     if not abort_file.is_absolute():

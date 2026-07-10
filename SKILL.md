@@ -41,7 +41,7 @@ Hard rules:
 - Generate large jobs in recoverable batches or micro-batches. Use streaming only for visibility.
 - Apply a changed batch size only to the pending range. Preserve mixed historical batch sizes.
 - Promote output to `.done.md` only after deterministic batch QA passes.
-- Reuse completed output only when its input, QIDs, prompt version, schema, provider, model, and knowledge-base fingerprints match.
+- Reuse completed output when request identity (input, QIDs, prompt, schema, and knowledge base) matches. Track provider, model, and fallback separately as execution identity.
 - Merge only manifest-listed `qa_passed` batches. Never scan old `.done.md` files as a substitute for the manifest.
 - Reject empty output, missing QIDs, duplicate QIDs, range drift, ledger-answer conflicts, missing answer fields, and missing required memory lines.
 - Keep partial, attempt, micro, stale, failed, and replaced files out of final merge.
@@ -99,11 +99,11 @@ Default to a compact study-guide answer card:
 For full-project generation, prefer the bundled scripts over ad hoc file logic:
 
 ```powershell
-python scripts/provider_runtime.py --project-root . --batch-size auto --micro-batch-size 10 --resume
+python scripts/provider_runtime.py --project-root . --batch-size auto --micro-batch-size 10
 python scripts/qa_final.py --project-root . --input outputs/merged/verified_merged.md
 ```
 
-The runtime reads the ledger automatically when `--input` is omitted. `--batch-size` must actually partition pending ledger records. `--resume` must skip only verified, fingerprint-matching work.
+The runtime reads the ledger automatically when `--input` is omitted and resumes verified matching work by default. `--resume` remains accepted only for old CLI compatibility. `--batch-size` must partition pending ledger records without splitting A3/A4 or B1 groups.
 
 Provider policy:
 

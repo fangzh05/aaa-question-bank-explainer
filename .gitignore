@@ -6,3 +6,5 @@ knowledge_base/
 question_bank_config.json
 question_bank_config.yaml
 .env
+.venv/
+*.egg-info/

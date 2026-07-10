@@ -14,7 +14,7 @@ Store one current record per line in `outputs/ledger/question_ledger.jsonl`. Req
 
 ```text
 qid, original_number, source_file, source_page, type, stem, options,
-provided_answer, final_answer, evidence_status, evidence_level,
+provided_answer, final_answer, group_id, group_role, shared_options_id, evidence_status, evidence_level,
 explanation_status, qa_flags, duplicate_of, created_at, updated_at
 ```
 
@@ -46,7 +46,8 @@ Run deterministic QA before creating `.done.md`. Require:
 - one non-empty `【原题】` section;
 - exactly one `答案：` line per block;
 - answer letter matching ledger and option text present;
-- exactly one `【一句话记忆】` for choice questions;
+- choice questions contain `【选项分析】` with one concrete `字母：分析` row for every actual option;
+- exactly one `【一句话记忆】` for choice questions; non-choice questions do not require an answer letter or memory sentence;
 - no duplicate or range-external QID;
 - no known template or source residue.
 
@@ -78,7 +79,7 @@ Load expected QIDs automatically from the ledger when the CLI does not receive e
 - output contains at least one question block;
 - actual QIDs equal expected QIDs exactly in order;
 - no missing, duplicate, unexpected, or out-of-range QID;
-- each block has exactly one answer and memory field plus original question;
+- each choice block has exactly one answer, one memory field, and complete option analysis; non-choice blocks require only the original question and substantive response;
 - manifest question count equals parsed block count;
 - no repeated separators, template residue, or source noise.
 
