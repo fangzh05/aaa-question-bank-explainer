@@ -1,5 +1,9 @@
 # AAA题库解析大师
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-v0.3.0-blue.svg)](https://github.com/fangzh05/aaa-question-bank-explainer/releases)
+![Codex Skill](https://img.shields.io/badge/Codex-Skill-black.svg)
+
 一个面向中文医学与考试题库的 Codex Skill：将题目解析生产过程做成可恢复、可审计、带质量门禁的流水线。
 
 它适合处理大量选择题，并输出紧凑的学习卡式解析：**答案 → 机制 → 干扰项辨析 → 一句话记忆**。项目不会把提示词或模型报错伪装成解析；当没有可用模型服务时会明确失败。
